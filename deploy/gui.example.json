@@ -1,0 +1,13 @@
+{
+  "base_url": "https://your-api.example.com",
+  "token": "",
+  "token_kind": "bearer",
+  "model": "your-model",
+  "max_tokens": 64000,
+  "accept_invalid_certs": false,
+  "endpoint_kind": "generic",
+  "inject_file": "",
+  "auto_compact_tokens": 80000,
+  "tool_tier": "core",
+  "last_project": ""
+}

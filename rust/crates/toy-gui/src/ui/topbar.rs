@@ -1,0 +1,296 @@
+use eframe::egui::{self, Align, CornerRadius, FontId, Layout, Margin, RichText, Stroke, Vec2};
+
+use crate::app::ToyApp;
+use crate::theme;
+use crate::ui::icons::{self, Icon};
+use crate::ui::{fit_text, icon_button};
+
+pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
+    let t = theme::tokens(app.settings.theme);
+    egui::Panel::top("topbar")
+        .frame(egui::Frame::new().fill(t.bg_app).inner_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 9,
+            bottom: 8,
+        }))
+        .show(ui, |ui| {
+            header(app, ui, &t);
+            if app.any_turn_running() {
+                let status = if app.running {
+                    "当前对话生成中".to_string()
+                } else {
+                    app.turns
+                        .values()
+                        .find(|turn| !app.is_viewing_turn(turn))
+                        .map_or_else(
+                            || "后台生成中".to_string(),
+                            |turn| format!("「{}」后台生成中", turn.session_title),
+                        )
+                };
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(t.accent));
+                    let text = fit_text(
+                        ui,
+                        &status,
+                        ui.available_width(),
+                        &FontId::proportional(theme::TEXT_SMALL),
+                    );
+                    ui.label(
+                        RichText::new(text)
+                            .size(theme::TEXT_SMALL)
+                            .color(t.text_dim),
+                    )
+                    .on_hover_text(status);
+                });
+            }
+            if let Some(diagnostics) = app
+                .current_skill_diagnostics()
+                .filter(|items| !items.is_empty())
+            {
+                ui.collapsing("Skills 来源／信任诊断（非会话历史）", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for diagnostic in diagnostics {
+                                ui.monospace(diagnostic.to_string());
+                            }
+                        });
+                });
+            }
+            if let Some(error) = app.error.clone() {
+                ui.add_space(7.0);
+                banner(ui, &t, &error, true, || app.error = None);
+            } else if let Some(warning) = app.font_warning.clone() {
+                ui.add_space(7.0);
+                banner(ui, &t, &warning, false, || app.font_warning = None);
+            }
+        });
+}
+
+#[allow(clippy::too_many_lines)]
+fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
+    ui.horizontal(|ui| {
+        let expanded = crate::ui::sidebar::expanded(app, ui.ctx());
+        if icon_button(ui, Icon::Sidebar, expanded, t)
+            .on_hover_text(if expanded {
+                "收起项目侧栏"
+            } else {
+                "展开项目侧栏"
+            })
+            .clicked()
+        {
+            app.sidebar_open = Some(!expanded);
+        }
+        if !expanded {
+            if icon_button(ui, Icon::Folder, false, t)
+                .on_hover_text("打开项目")
+                .clicked()
+            {
+                app.open_project_dialog();
+            }
+            if icon_button(ui, Icon::Settings, false, t)
+                .on_hover_text("设置")
+                .clicked()
+            {
+                app.open_settings(0);
+            }
+        }
+        let title_width = (ui.available_width() - 146.0).max(0.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(title_width, 34.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let name = app.project_root.as_ref().map_or_else(
+                    || "未打开项目".to_string(),
+                    |root| {
+                        root.file_name().map_or_else(
+                            || crate::projects::display_path(root),
+                            |name| name.to_string_lossy().into_owned(),
+                        )
+                    },
+                );
+                let title = current_title(app);
+                let project_width = if title.is_some() {
+                    title_width * 0.4
+                } else {
+                    title_width
+                };
+                let label = fit_text(
+                    ui,
+                    &name,
+                    project_width,
+                    &FontId::proportional(theme::TEXT_UI),
+                );
+                let response = ui.label(
+                    RichText::new(label)
+                        .size(theme::TEXT_UI)
+                        .strong()
+                        .color(t.text),
+                );
+                response.on_hover_text(app.project_root.as_ref().map_or_else(
+                    || "通过左侧文件夹按钮打开项目".to_string(),
+                    |root| crate::projects::display_path(root),
+                ));
+                if let Some(title) = title {
+                    ui.label(RichText::new("·").color(t.text_faint));
+                    let label = fit_text(
+                        ui,
+                        &title,
+                        ui.available_width(),
+                        &FontId::proportional(theme::TEXT_UI),
+                    );
+                    ui.label(RichText::new(label).size(theme::TEXT_UI).color(t.text_dim))
+                        .on_hover_text(title);
+                }
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let command = egui::Button::new(
+                RichText::new(command_label())
+                    .size(theme::TEXT_SMALL)
+                    .color(t.text_dim),
+            )
+            .fill(t.bg_panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(96.0, 34.0));
+            if ui.add(command).on_hover_text("打开命令面板").clicked() {
+                app.palette_open = true;
+                app.palette_query.clear();
+                app.palette_index = 0;
+                app.palette_focus = true;
+            }
+            if icon_button(ui, Icon::Copy, false, t)
+                .on_hover_text("复制整段对话")
+                .clicked()
+            {
+                let text = app.conversation_text();
+                if !text.is_empty() {
+                    ui.ctx().copy_text(text);
+                    app.status = "已复制整段对话".to_string();
+                }
+            }
+            if !app.running && app.checkpoint_count > 0 {
+                let undo = egui::Button::new(
+                    RichText::new("撤销改动")
+                        .size(theme::TEXT_SMALL)
+                        .color(t.text_dim),
+                )
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(70.0, 30.0));
+                if ui
+                    .add(undo)
+                    .on_hover_text(format!(
+                        "撤销本会话最近一次代码修改（共 {} 个检查点）",
+                        app.checkpoint_count
+                    ))
+                    .clicked()
+                {
+                    app.undo_last_file_checkpoint();
+                }
+            }
+        });
+    });
+}
+
+fn command_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘K  命令"
+    } else {
+        "Ctrl+K  命令"
+    }
+}
+
+fn current_title(app: &ToyApp) -> Option<String> {
+    if let Some(session) = &app.session {
+        if let Some(title) = session
+            .meta
+            .title
+            .as_ref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            return Some(title.clone());
+        }
+    }
+    let id = app.current_id.as_ref()?;
+    app.sessions
+        .iter()
+        .find(|summary| &summary.id == id)
+        .map(|summary| summary.title.clone())
+}
+
+fn banner(
+    ui: &mut egui::Ui,
+    t: &theme::Tokens,
+    message: &str,
+    is_error: bool,
+    mut dismiss: impl FnMut(),
+) {
+    let accent = if is_error { t.danger } else { t.warning };
+    let fill = if is_error {
+        t.danger_soft
+    } else {
+        t.bg_elevated
+    };
+    let id = ui.make_persistent_id(("banner_details", is_error, message));
+    let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                icons::paint(ui.painter(), rect, Icon::Warning, accent, 1.4);
+                let width = (ui.available_width() - 174.0).max(0.0);
+                let summary = message.lines().next().unwrap_or(message);
+                let text = fit_text(ui, summary, width, &FontId::proportional(theme::TEXT_SMALL));
+                ui.add_sized(
+                    [width, 22.0],
+                    egui::Label::new(RichText::new(text).size(theme::TEXT_SMALL).color(t.text))
+                        .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::ui::icon_button_sized(ui, Icon::Close, 22.0, t)
+                        .on_hover_text("关闭提示")
+                        .clicked()
+                    {
+                        dismiss();
+                    }
+                    if ui
+                        .small_button("复制")
+                        .on_hover_text("复制完整信息")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(message.to_string());
+                    }
+                    if ui
+                        .small_button(if open { "收起" } else { "详情" })
+                        .clicked()
+                    {
+                        open = !open;
+                    }
+                });
+            });
+            if open {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(message).size(theme::TEXT_SMALL).color(t.text),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+            }
+        });
+    ui.data_mut(|data| data.insert_temp(id, open));
+}

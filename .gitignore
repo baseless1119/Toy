@@ -1,0 +1,18 @@
+__pycache__/
+archive/
+.omx/
+.toy/
+.trae/
+dist/
+.claude/
+.claude.json
+agent_logs/
+.screenshots/
+.sandbox-home/
+.sandbox-tmp/
+
+# 本机密钥与部署凭据
+rust/智谱.txt
+rust/.clawd-todos.json
+deploy/gui.json
+deploy/feishu.json

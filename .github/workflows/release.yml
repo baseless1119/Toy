@@ -1,0 +1,59 @@
+name: RC candidate packages
+
+# Manual, immutable source selection only. No tags, releases or registry publish.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev fonts-noto-cjk
+      - name: Windows single-job build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_BUILD_JOBS=1" >> $env:GITHUB_ENV'
+      - name: Packaging regression tests
+        run: python -m unittest discover -s scripts/tests -v
+      - name: Format
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+      - name: Workspace tests
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+      - name: Strict Clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - name: Build locked release executables and archive
+        run: python scripts/release.py --target ${{ matrix.target }} --require-license-texts
+      - name: Upload unsigned candidates (not a public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: toy-rc-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            rust/target/release-artifacts/**/*.zip
+            rust/target/release-artifacts/**/*.tar.gz
+            rust/target/release-artifacts/**/*.sha256
+          if-no-files-found: error
+          retention-days: 14

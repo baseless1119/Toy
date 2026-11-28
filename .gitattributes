@@ -1,0 +1,6 @@
+# 让 Git 识别文本文件，但不强制转换现有文件的换行符。
+# 仓库中已有部分文件是 CRLF；强制 eol=lf 会让 Windows 工作区持续显示伪修改。
+* text=auto
+
+# Preserve upstream license bytes for cross-platform SHA256 verification.
+third_party/licenses/** -text

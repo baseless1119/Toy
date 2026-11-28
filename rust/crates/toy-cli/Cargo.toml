@@ -1,0 +1,29 @@
+[package]
+name = "toy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "toy"
+path = "src/main.rs"
+
+[dependencies]
+api = { path = "../api" }
+commands = { path = "../commands" }
+compat-harness = { path = "../compat-harness" }
+crossterm = "0.28"
+pulldown-cmark = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rustyline = "15"
+runtime = { path = "../runtime" }
+serde_json = "1"
+sha2 = "0.10"
+# Maintained Tree-sitter highlighter; keep its complete built-in language set.
+lumis = "0.19.5"
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }
+tools = { path = "../tools" }
+
+[lints]
+workspace = true

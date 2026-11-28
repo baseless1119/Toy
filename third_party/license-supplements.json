@@ -1,0 +1,1264 @@
+{
+  "schema_version": 1,
+  "description": "Unmodified upstream license texts for exact crates.io packages; locked crate checksums and published .cargo_vcs_info.json bind provenance. Not legal clearance.",
+  "packages": [
+    {
+      "name": "accesskit",
+      "version": "0.24.1",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "d3b7f7f85a7e5f68090000ed7622545829afd484d210358702ae4cb97dd0c320",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "vcs_commit": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "path_in_vcs": "common",
+      "files": [
+        {
+          "path": "third_party/licenses/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT"
+        },
+        {
+          "path": "third_party/licenses/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium",
+          "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+          "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium"
+        }
+      ]
+    },
+    {
+      "name": "clipboard-win",
+      "version": "5.4.3",
+      "spdx": "BSL-1.0",
+      "selected_license": "BSL-1.0",
+      "crate_checksum": "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a",
+      "repository": "https://github.com/DoumanAsh/clipboard-win",
+      "vcs_commit": "ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
+      "path_in_vcs": "",
+      "files": [
+        {
+          "path": "third_party/licenses/clipboard-win/ed27008ae5d1f10cfbb266de039f0fb35fd05a56/LICENSE",
+          "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+          "url": "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/ed27008ae5d1f10cfbb266de039f0fb35fd05a56/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "codebook-tree-sitter-typst",
+      "version": "0.12.1",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "7f785ad90ce80edd9e8b3d00890af0bc163e9a2c38f03daa18aede98d343d093",
+      "repository": "https://github.com/uben0/tree-sitter-typst",
+      "vcs_commit": "e3265a241bbcfb19e40b2c818ddc5b6148f7167a",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "4e825c0a0995dfa3f1b6938679ded81c478b9c9ad9da7fabc0da084efdbd65ac"
+        },
+        {
+          "path": "queries/typst/highlights.scm",
+          "sha256": "32264ad06f757ebe8e90da3ae51ba6728a81dbd6e73763edf9128574adc79710"
+        },
+        {
+          "path": "queries/typst/injections.scm",
+          "sha256": "f5e43fa27e5798c20b526edcd10207412d82251fec56adb1a8d5590afa839348"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "78db2229c7f6a99f2eb51f3a9879b98187949ccd85ef9cd9a36f7e09ef6390d0"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-typst/e3265a241bbcfb19e40b2c818ddc5b6148f7167a/LICENSE",
+          "sha256": "0d129fe54977b282fa928da9bcf1f609d3388b54862361c9292d83605f71bd4b",
+          "url": "https://raw.githubusercontent.com/uben0/tree-sitter-typst/e3265a241bbcfb19e40b2c818ddc5b6148f7167a/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "ecolor",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "0656a7530b9e2841ee7a5f983965bdd9840c32f4012f759cfd44b912cced6b34",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/ecolor",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "eframe",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "55ad41fac6e3149abb4866e93df37dbd33baa95db525c3368c944584e95a5dc2",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/eframe",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "egui",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "dc938cc27cd911415e1e4d151bc56ff9df063d8db081374e87aeb805ea74b2ba",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/egui",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "egui-wgpu",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "5cef1f6d1bba40b09a4d0d62cb822b81030922cfbf65c5373398c3a3caafc5bd",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/egui-wgpu",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "egui-winit",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "98466000559d66ba4db786a30448b01483946add4188e7f10f522a27b4fb89cc",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/egui-winit",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "egui_glow",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "606ed4167daf341e5753d703285c4c1d562324b2c07aa8f405cd7d066fe58f3b",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/egui_glow",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "emath",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "52c8d4141cf0f60fb2f7aefaf352d3ffa5171ef0ab09731c64391801e95e48f1",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/emath",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "epaint",
+      "version": "0.36.2",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "a0ec0308dc23130fc1a7d4623a8534c2ed069c6dc84e258ee4f3de99615aa1a3",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/epaint",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "epaint_default_fonts",
+      "version": "0.36.2",
+      "spdx": "(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0",
+      "selected_license": "(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0",
+      "crate_checksum": "773fa9c96dd0dbef887e39d0ed6177f141cce4d68e6041df77570aa3702dfa13",
+      "repository": "https://github.com/emilk/egui",
+      "vcs_commit": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "path_in_vcs": "crates/epaint_default_fonts",
+      "files": [
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE",
+          "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT",
+          "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+          "url": "https://raw.githubusercontent.com/emilk/egui/49682f8baa058bf49e011035cfbd6e825f88a5ef/LICENSE-MIT"
+        }
+      ],
+      "additional_license_files": [
+        {
+          "path": "fonts/emoji-icon-font-mit-license.txt",
+          "sha256": "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1"
+        },
+        {
+          "path": "fonts/Hack-Regular.txt",
+          "sha256": "47c0cccbeec7e8614548cc485588b28149e7874188df5f41b36efebcee285c87"
+        },
+        {
+          "path": "fonts/OFL.txt",
+          "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+        },
+        {
+          "path": "fonts/UFL.txt",
+          "sha256": "2f0015108d68627bd788d313f529c21ff4da2c2c42a5e1f3883acc83480f9002"
+        }
+      ],
+      "source_assets": [
+        {
+          "path": "fonts/emoji-icon-font.ttf",
+          "sha256": "f426bec371f484646d002717e2c555a95cd5145e635d83a48bbef83f3abf18ca"
+        },
+        {
+          "path": "fonts/Hack-Regular.ttf",
+          "sha256": "15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125"
+        },
+        {
+          "path": "fonts/NotoEmoji-Regular.ttf",
+          "sha256": "415dc6290378574135b64c808dc640c1df7531973290c4970c51fdeb849cb0c5"
+        },
+        {
+          "path": "fonts/Ubuntu-Light.ttf",
+          "sha256": "80307b8da7649aa4ee4d484b232140e3ce1ec0ca093073d3c53c8f5a5ced7a70"
+        }
+      ]
+    },
+    {
+      "name": "gl_generator",
+      "version": "0.14.0",
+      "spdx": "Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "crate_checksum": "1a95dfc23a2b4a9a2f5ab41d194f8bfda3cabec42af4e39f08c339eb2a0c124d",
+      "repository": "https://github.com/brendanzab/gl-rs",
+      "vcs_commit": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+      "path_in_vcs": null,
+      "files": [
+        {
+          "path": "third_party/licenses/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "khronos_api",
+      "version": "3.1.0",
+      "spdx": "Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "crate_checksum": "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc",
+      "repository": "https://github.com/brendanzab/gl-rs",
+      "vcs_commit": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+      "path_in_vcs": null,
+      "files": [
+        {
+          "path": "third_party/licenses/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "lumis-wasm-runtime",
+      "version": "0.6.5",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "05354d55cee68f1f5a1fee56a97702090560ca7080bbb70ab36cf55431f4e476",
+      "repository": "https://github.com/leandrocp/lumis",
+      "vcs_commit": "d1e8c61ef723c9ea3890d3b20dd430d2e31e428f",
+      "path_in_vcs": "crates/lumis-wasm-runtime",
+      "files": [
+        {
+          "path": "third_party/licenses/lumis/d1e8c61ef723c9ea3890d3b20dd430d2e31e428f/LICENSE",
+          "sha256": "8a86e803f327c16705b514810ac5ea9c421556dfb293c4e8df54bde86e3a5871",
+          "url": "https://raw.githubusercontent.com/leandrocp/lumis/d1e8c61ef723c9ea3890d3b20dd430d2e31e428f/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "profiling",
+      "version": "1.0.18",
+      "spdx": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "crate_checksum": "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5",
+      "repository": "https://github.com/aclysma/profiling",
+      "vcs_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "path_in_vcs": "profiling",
+      "files": [
+        {
+          "path": "third_party/licenses/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+          "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+        },
+        {
+          "path": "third_party/licenses/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+          "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-asm",
+      "version": "0.24.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "743a0377253cd5505841e61ba1093a04b3a949b2b751752ff956040dda14f1bc",
+      "repository": "https://github.com/RubixDev/tree-sitter-asm",
+      "vcs_commit": "5bb5b03e3c1ce5853b5282b9fba060f7c7bbf11e",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "272c60ca9eddab6261601d9c6030d3469d629d1770938d396718971778ff4fb8"
+        },
+        {
+          "path": "queries/asm/highlights.scm",
+          "sha256": "d0824a9e4e1eb4358b11de323328cb6a2143b164b85c8f1afdcf725d46c30e35"
+        },
+        {
+          "path": "queries/asm/injections.scm",
+          "sha256": "54e69a34df675a26262747c95a30ef305097b7d452c99c7cfb9ce6bedf50afc5"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "2ee9552a2ccb0b44242099d57a17869e42793e1114a19fe094ccfb64aa932365"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-asm/5bb5b03e3c1ce5853b5282b9fba060f7c7bbf11e/LICENSE",
+          "sha256": "0e9f43573925c2e4b49f328a45c4df22c882191d77d876b0d18ecd60bd21e17c",
+          "url": "https://raw.githubusercontent.com/RubixDev/tree-sitter-asm/5bb5b03e3c1ce5853b5282b9fba060f7c7bbf11e/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-bicep",
+      "version": "1.1.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "c02553520c500f552f1dee90d02a29717c82d5b395204b3995d356c6d15931f9",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-bicep",
+      "vcs_commit": "bff59884307c0ab009bd5e81afd9324b46a6c0f9",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "2ec5e56674bfa5499491c6f4082e897d6ec945823a488a3da02638bd859a439c"
+        },
+        {
+          "path": "queries/folds.scm",
+          "sha256": "2449a2ab5d1c34a24ddaf4169a72bb7062ac5c21a3c5805ff713b7a30767507b"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "3510c0ced4d9f068ec872674ad9998b48a6fcbb10484c779fd4e69041874c581"
+        },
+        {
+          "path": "queries/indents.scm",
+          "sha256": "eea29643d1e8776f97cdde622343e5a1a4f68db918e138bd193b5d1811151eb0"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "045f3bef40cc959c727d1b819f1ee505890d889a89ec4e5d552a09ef2ee0b2e2"
+        },
+        {
+          "path": "queries/locals.scm",
+          "sha256": "9099ae35ed38c97787c16271ec509474106e516ffaed856b16238fbb9e1eeb81"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "3368c494203589f6c511a21590bb9aeb4ac2935eff12252daeca1650464ddf94"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-bicep/bff59884307c0ab009bd5e81afd9324b46a6c0f9/LICENSE",
+          "sha256": "099c44248f8cf353123211318680e93465587c005a4b3730ce8cb5334de043d6",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-bicep/bff59884307c0ab009bd5e81afd9324b46a6c0f9/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-commonlisp",
+      "version": "0.4.1",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "36c662ae95eee8c5ada519d4fe87261c5fbcc3ffaac4b10c03d460154cd6a9b2",
+      "repository": "https://github.com/theHamsta/tree-sitter-commonlisp",
+      "vcs_commit": "9db594efb43574c5fe4a1f880568b1f0d0ee6057",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "67694aa144004e79088da09c29652bca050b6600097cb79be4e2f164bd5c6882"
+        },
+        {
+          "path": "queries/tags.scm",
+          "sha256": "6800ea8d8b843730b56d9da5ce73192de212cb541f00385e49ffa2f8c1a6839b"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "a9ed06fc1e039f23146fefb8a0e0e038fae44ac5f1125171a057df84bb0d4144"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-commonlisp/9db594efb43574c5fe4a1f880568b1f0d0ee6057/LICENSE.md",
+          "sha256": "00bb7f417416e8233ae465209e72eaa6162d53b061add7d9bed0238552a6fa0c",
+          "url": "https://raw.githubusercontent.com/theHamsta/tree-sitter-commonlisp/9db594efb43574c5fe4a1f880568b1f0d0ee6057/LICENSE.md"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-cpp",
+      "version": "0.23.4",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "df2196ea9d47b4ab4a31b9297eaa5a5d19a0b121dceb9f118f6790ad0ab94743",
+      "repository": "https://github.com/tree-sitter/tree-sitter-cpp",
+      "vcs_commit": "f41e1a044c8a84ea9fa8577fdd2eab92ec96de02",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "52136576a9a9dacd9e95a8de0f351689bf46140738572ab4e9f24c9278e6b458"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "0791a308ef7c0a9e40b8415a2e9cee85b528a8bb21697e65c79872e8848dd972"
+        },
+        {
+          "path": "queries/tags.scm",
+          "sha256": "029731ca946e32f919491d9f76c85a50e5deb5ad1934e37fd6849312c0d4a705"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "c0a93751d708440bb2c1929d738a5b03c4b835f61e5aeb580d0af269faf68f8d"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-cpp/f41e1a044c8a84ea9fa8577fdd2eab92ec96de02/LICENSE",
+          "sha256": "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1",
+          "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-cpp/f41e1a044c8a84ea9fa8577fdd2eab92ec96de02/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-d",
+      "version": "0.8.2",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "66c6fa0082e20747a92c5c863cadb7775fbe344f212837f03fc0f7187adf6fd1",
+      "repository": "https://github.com/gdamore/tree-sitter-d",
+      "vcs_commit": "45e5f1e9d6de2c68591bc8e5ec662cf18e950b4a",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "0e5dfd7d502d0485fec8ba3a3accf6708d007de5bf48bc9024970fd47e1686b0"
+        },
+        {
+          "path": "queries/helix-highlights.scm",
+          "sha256": "65d1e92adfde31d38e849e2260e3f36f724cffccb5256994e0a0b2112b83c7e4"
+        },
+        {
+          "path": "queries/helix-indents.scm",
+          "sha256": "fa07f65b10344ac2cb3c36d52e34b06cafc2c5a7b99521ae0e61106fff9fa838"
+        },
+        {
+          "path": "queries/helix-injections.scm",
+          "sha256": "8db8eba23a8109ab14901ca62e2bcb27e2c38d96cbe0362c02dc6f71fdafd28f"
+        },
+        {
+          "path": "queries/helix-textobjects.scm",
+          "sha256": "fb9eb631dc9e2e420536dbcdd2125c7fecbf2b13347f4c304830db5d70c8ab64"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "e870f8b775b95f30319b30455be53a100f7deea9d3f594023122a114bee6c752"
+        },
+        {
+          "path": "queries/indents.scm",
+          "sha256": "fa07f65b10344ac2cb3c36d52e34b06cafc2c5a7b99521ae0e61106fff9fa838"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "8db8eba23a8109ab14901ca62e2bcb27e2c38d96cbe0362c02dc6f71fdafd28f"
+        },
+        {
+          "path": "queries/nova-folds.scm",
+          "sha256": "bc8735d4af0b6c4dd1d979849767c4fa064eaba46e4813ccaa9edb1bbaf516c0"
+        },
+        {
+          "path": "queries/nova-highlights.scm",
+          "sha256": "122c5ae2f170e1a1de2fb6759bcd8a2649bb473e0292158cd523d822378ac9cf"
+        },
+        {
+          "path": "queries/nova-symbols.scm",
+          "sha256": "d280204a45b0dffac587245cf719a357b92e4ea138b86e657bfd8bff8bfeddbe"
+        },
+        {
+          "path": "queries/tags.scm",
+          "sha256": "8296a2b79c22c541b9173434cc12be5160dd01e77c4dca956fae088f26c7c786"
+        },
+        {
+          "path": "queries/textobjects.scm",
+          "sha256": "fdeb9633d892a2bf2a1caa69904252f8447259b7a115d85625e456745b6bf951"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "7d60a7685d759043b7e7d363e4a2afde7e65b5b9c21c31bd16446a1f3b25b47c"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-d/45e5f1e9d6de2c68591bc8e5ec662cf18e950b4a/LICENSE.txt",
+          "sha256": "ecf206b1a27e8e4ea07f1e1529cb111b4be5ce8420bd27b8269981d9c0c389f8",
+          "url": "https://raw.githubusercontent.com/gdamore/tree-sitter-d/45e5f1e9d6de2c68591bc8e5ec662cf18e950b4a/LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-fish",
+      "version": "3.6.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "014e3b299f251e9c2e372e3b5e1b0323ef21196e9aa2e90a5bc1f6130cbe8b18",
+      "repository": "https://github.com/ram02z/tree-sitter-fish",
+      "vcs_commit": "aa074a0bacde8b5823c592574d7138f156a95776",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "eb2b0d32a993838ce11e0123c2ef8abdc1570fd4c02b6e0183215a3e0d72e7b0"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "b0b7975573571de38eb4700459e3f5cdb02f5cf7543bcb466937071352b914f2"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "9e4ea229eb16406b321d80c0f3a9e713d796f384ed2bddc69e9af18a6135c62e"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-fish/aa074a0bacde8b5823c592574d7138f156a95776/LICENSE",
+          "sha256": "6b0382b16279f26ff69014300541967a356a666eb0b91b422f6862f6b7dad17e",
+          "url": "https://raw.githubusercontent.com/ram02z/tree-sitter-fish/aa074a0bacde8b5823c592574d7138f156a95776/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-fortran",
+      "version": "0.6.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "ea5fea41363a9b59666001dc26c4b356d4e164da27c6ce31145e00aba6bf9b16",
+      "repository": "https://github.com/stadelmanma/tree-sitter-fortran",
+      "vcs_commit": "48593829df8a929bfe58528eedcf405171921005",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "5e71a40f207e9bcdea43f7b013380883d66efd54c9d48119a855b349e0de925b"
+        },
+        {
+          "path": "queries/folds.scm",
+          "sha256": "2613c48b0d510563f195eeaa08c90d844133f92e5bf05ce9375bb2937e2e0c0a"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "dca687f0463378a730250dbefd45de75fc9246d86dc7d44a5678f6be62b452a1"
+        },
+        {
+          "path": "queries/indents.scm",
+          "sha256": "835647ed03ad3bf745000109cb6575615efef9b54c70684a202c24e923881be2"
+        },
+        {
+          "path": "queries/locals.scm",
+          "sha256": "974a8ff44a1b85a333d4ea85e5515e7dfc095b79f2b927326b38d875b5617122"
+        },
+        {
+          "path": "queries/tags.scm",
+          "sha256": "bc7ed10f9531b51893453b35eb8f2d6075391dfb7b123c1378e276419ee4cb02"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "fa2bdfe9e6a43e449cac69cc7d33590410f8fe2ff14a2f29d0290abb8d091e19"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-fortran/48593829df8a929bfe58528eedcf405171921005/LICENSE",
+          "sha256": "c0fc02a86ae2b179c4729694c523bbf42da674e5136ed8e12e3cb2f26556ea9f",
+          "url": "https://raw.githubusercontent.com/stadelmanma/tree-sitter-fortran/48593829df8a929bfe58528eedcf405171921005/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-glsl",
+      "version": "0.2.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "df0ee57cbf4c2b35d3a7f17a01bf33c0ef2e85987cb85e516ac8c6904c4e62ac",
+      "repository": "https://github.com/theHamsta/tree-sitter-glsl",
+      "vcs_commit": "a6a297b59bd615589d55f4529313dc2c87e815b8",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "8e4348daa59e73aab734a074b66bb84808629bdd38dbb2bb8ed27faf32ff75a6"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "e43ffe517d8810dba9e3dbb195cb65ea7e6b575bbaf513dd6032416034b06211"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "b2728cdcd721d15774f10e5f9826f01eb58240440fb0e2543a91548fc64dc4d4"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-glsl/a6a297b59bd615589d55f4529313dc2c87e815b8/LICENSE",
+          "sha256": "f44d7107a33801260dc82624c91a71ebf5918b4038a0fb0e3ef60e2dd9ba1999",
+          "url": "https://raw.githubusercontent.com/theHamsta/tree-sitter-glsl/a6a297b59bd615589d55f4529313dc2c87e815b8/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-heex",
+      "version": "0.8.1",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "732a4d5994094920f52c4d74bc336cd3739536d68d6140939bc62194f04f4f00",
+      "repository": "https://github.com/phoenixframework/tree-sitter-heex",
+      "vcs_commit": "008626a3fad379d17c81d5ed576edd9bd7a4fbf7",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "be9b6725c89ddbb825782e99ccb682dca28a9b41d0efb7a9204c63f81d715e44"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "1f334d56854fcfb736abafda9342537f93534ca086bcfd020172c3e95d54901e"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "507cfe4e05b7d6bae50bb5efc2080e4fcc58a47d3350f4faa25e57dff6905634"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "6dd6b21748c97db6a0998ccc1ddede31950513ef5ce1f09fbcc6b30e31b273f4"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-heex/008626a3fad379d17c81d5ed576edd9bd7a4fbf7/LICENSE.md",
+          "sha256": "a36f89fb6cebf85bfb6702c9a8bf39a17ea0fa7b98d1b2d8f4b281e9bdcd4994",
+          "url": "https://raw.githubusercontent.com/phoenixframework/tree-sitter-heex/008626a3fad379d17c81d5ed576edd9bd7a4fbf7/LICENSE.md"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-java",
+      "version": "0.23.5",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "0aa6cbcdc8c679b214e616fd3300da67da0e492e066df01bcf5a5921a71e90d6",
+      "repository": "https://github.com/tree-sitter/tree-sitter-java",
+      "vcs_commit": "94703d5a6bed02b98e438d7cad1136c01a60ba2c",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "b89ada7566bda16a8d7a710755c27824d6097e44b8d3b1dafbb749f3c34d13e0"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "576c0df8df0b116cd642140ddc508c01f9d3283582afd8581c1f35caf4d71386"
+        },
+        {
+          "path": "queries/tags.scm",
+          "sha256": "bcb22147b8582d92743fc973864cefb894a4c12b3957f16f3d472b2ec7cd4c49"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "47ca521cd7a888d671d9f26301e8697fa686e04912032e959d242b5f25877eb6"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-java/94703d5a6bed02b98e438d7cad1136c01a60ba2c/LICENSE",
+          "sha256": "52ed137b039cd9c46409bc22e89938af911c95b157feae2d040b51e6084369a7",
+          "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-java/94703d5a6bed02b98e438d7cad1136c01a60ba2c/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-jinja",
+      "version": "0.13.1",
+      "spdx": "Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "crate_checksum": "2d637bbb494dab59f7fd02678a87efe2d8fba685eebe4d3ea537f089410d7c0d",
+      "repository": "https://github.com/cathaysia/tree-sitter-jinja",
+      "vcs_commit": "f46e979278123e3b6949381896f3917f378af068",
+      "path_in_vcs": "tree-sitter-jinja",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "9c8f0c65b917e9ab2833726bf4c6b07be7892b6e24d534d95ce011ba65fe1c97"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "cec8980f287057031ccfa8c3eba23b3ebe3db7f222ccacfbd4753e08aef079e2"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "b19f6712f5b454bcbf4d39ac72898a812265e8f90ad6585e4b8535bc417ee51e"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "d10232d0e829b0e06751dbdc4cd430c5a06d127cf9cbcc7d96abd48b4b7c239b"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-jinja/f46e979278123e3b6949381896f3917f378af068/LICENSE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "url": "https://raw.githubusercontent.com/cathaysia/tree-sitter-jinja/f46e979278123e3b6949381896f3917f378af068/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-json",
+      "version": "0.24.8",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "4d727acca406c0020cffc6cf35516764f36c8e3dc4408e5ebe2cb35a947ec471",
+      "repository": "https://github.com/tree-sitter/tree-sitter-json",
+      "vcs_commit": "ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "ecf4f5324171c5c1a94ba428c16711dc0316d3b2405ebf103be6e3eeb17de5dc"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "0511524465b56aed122580792254e68b6abbbfde7119f1d02b135acbe278233f"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "6a823bbabc1bbf85f4d7bedfff359e1751011294ac670bd51788c9aff0d68637"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-json/ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24/LICENSE",
+          "sha256": "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1",
+          "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-json/ee35a6ebefcef0c5c416c0d1ccec7370cfca5a24/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-julia",
+      "version": "0.23.1",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "4144731a178812ee867619b1e98b3b91e54c1652304b26e5ebe3175b701de323",
+      "repository": "https://github.com/tree-sitter/tree-sitter-julia",
+      "vcs_commit": "a8e1262997d5a45520a06cbe1b86c0737d507054",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "d64dcbc5316f869e8b7f8c7f277a88e0ee3266933e5985a8f8f1f01d399e51c1"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "6963a8450d144a18761a7b4e68787af497d06e51e92c31c15893cc583a19d0a4"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "7f55ea01fddf342e3c87d24a4f7b1dfd4026ad8a8443f3d897d8b65b77963337"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-julia/a8e1262997d5a45520a06cbe1b86c0737d507054/LICENSE",
+          "sha256": "74f800107f200f4e28da33e9c3f86230d37d8f4c0a4916f7111e800c395ee3a2",
+          "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-julia/a8e1262997d5a45520a06cbe1b86c0737d507054/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-llvm",
+      "version": "1.1.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "6fb805528a695786436a5eca32ce0ce252e8488c6e2074b7cf2e14d7ef55a42d",
+      "repository": "https://github.com/tree-sitter/tree-sitter-LLVM",
+      "vcs_commit": "e886e094421f81037d72cee27a4e0b0067ed796b",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "ecef0e7afacce4ef66308d8fa4890385dc7d196b1163b7d1573435c328f4516e"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "b417cfc7c63b3b4cce66eb24a60eda3629ca9ad653be23735b527d283404ed58"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "7930c120af9542715bb736dfe9225011e2495adc78b4ff9f44fe01e384aeff41"
+        },
+        {
+          "path": "Cargo.toml.orig",
+          "sha256": "1c2064ccdf357ff8757afc221753826b57aa0d53fa5f6a905384ce3e8e16a4bb"
+        }
+      ],
+      "source_repository": "https://github.com/benwilliamgraham/tree-sitter-llvm",
+      "source_repository_note": "Published repository URL returns HTTP 404. The exact published VCS commit is retrievable from the author repository; Cargo.toml and grammar.js match the published crate byte-for-byte. The declared repository and VCS commit are NOT replaced.",
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-llvm/e886e094421f81037d72cee27a4e0b0067ed796b/LICENSE",
+          "sha256": "a292ff39c53d0d2af3a0804ec291737508f1c888efb148f8f2bd3030e7cfdc48",
+          "url": "https://raw.githubusercontent.com/benwilliamgraham/tree-sitter-llvm/e886e094421f81037d72cee27a4e0b0067ed796b/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-lua",
+      "version": "0.5.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "8daaf5f4235188a58603c39760d5fa5d4b920d36a299c934adddae757f32a10c",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-lua",
+      "vcs_commit": "10fe0054734eec83049514ea2e718b2a56acd0c9",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "488317a19510e9390e26c000f21f6c3153e11cb22011f728735e2121e45ec5a1"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "d2625fb712357f86386878602d18845f9f3e90fee81f02a5ecd87be6512918d1"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "74914a7e9801547dad61d5b348d7b2128e8d426d51cbabb19053b75763764d33"
+        },
+        {
+          "path": "queries/locals.scm",
+          "sha256": "0a72d6880e9d8d6ef7715914d02ece1f08fb148eac715b195191030da8aedd2f"
+        },
+        {
+          "path": "queries/tags.scm",
+          "sha256": "fbe7ac23484845fe5ec15d40100f54d7a92e8b2788648414961bdbddaec9f976"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "016172714e10e7b5a3b25433cfd2a9626c983c6ede228fcc8301537da516e462"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-lua/10fe0054734eec83049514ea2e718b2a56acd0c9/LICENSE.md",
+          "sha256": "9a32b02e4c917b1ce6b5e79d8ea81e25cefd7f27d89c7235f2afb262c06cf32e",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-lua/10fe0054734eec83049514ea2e718b2a56acd0c9/LICENSE.md"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-make",
+      "version": "1.1.1",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "c5998dc7cbcbdab19fae8aefef982bf2d6544513d8d2e69cc44aec4c63810104",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-make",
+      "vcs_commit": "5e9e8f8ff3387b0edcaa90f46ddf3629f4cfeb1d",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "8d479621aff1ec8640ade8d889b72f032947bf96ba30e53c272dc84579d0bc65"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "295045cf653f02bdca99f86bd34667eabbc474939056209655505fae3c8c83f4"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "48643ddba43c8aff5860b194587fefa1e9da79b10e4b1653885fda9a44c76483"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-make/5e9e8f8ff3387b0edcaa90f46ddf3629f4cfeb1d/LICENSE",
+          "sha256": "28eecdb75b6de2d9020603531461444bf54db827ee2fb345a8fcf4dbee7c2ad1",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-make/5e9e8f8ff3387b0edcaa90f46ddf3629f4cfeb1d/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-md",
+      "version": "0.5.4",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-markdown",
+      "vcs_commit": "41ff24a6c775492c543b09228aeb98d1cd2b3a0f",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "tree-sitter-markdown/grammar.js",
+          "sha256": "f3ecf47636a4a251f2b06f3007aa5282cf6434262064407af2eca7dad5eb955f"
+        },
+        {
+          "path": "tree-sitter-markdown/queries/highlights.scm",
+          "sha256": "2eb06e766ccd672d49599d14f398f07f4f5f7f2208262993d3cd9207c1078e2f"
+        },
+        {
+          "path": "tree-sitter-markdown/queries/injections.scm",
+          "sha256": "64b1a6006b40176d8db986cc41350e4f9b292fd06bfedb0abfcdb1fb989aca3e"
+        },
+        {
+          "path": "tree-sitter-markdown/src/grammar.json",
+          "sha256": "bcc921c86ac6fe6fe02eadd9af51e63a0ebeac7914c32d4d34a6b22d2734d242"
+        },
+        {
+          "path": "tree-sitter-markdown-inline/grammar.js",
+          "sha256": "7c26695331c0b8eae26b0ec305a6e91a3fe82f389b5ffac50196b2b9f2add44e"
+        },
+        {
+          "path": "tree-sitter-markdown-inline/queries/highlights.scm",
+          "sha256": "9a88072f0ce54972c32fe7952ccb2d29254b6a7228bda1c7babc18df15cba797"
+        },
+        {
+          "path": "tree-sitter-markdown-inline/queries/injections.scm",
+          "sha256": "97bf17b9a973db8ee6868f543dd1eabdd81f19b8751a4fcf92db45f74462f4c5"
+        },
+        {
+          "path": "tree-sitter-markdown-inline/src/grammar.json",
+          "sha256": "4845724f73df627ea2da0383f3574978eb5d3c4d9c114b405a628c3aa558d31a"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-markdown/41ff24a6c775492c543b09228aeb98d1cd2b3a0f/LICENSE",
+          "sha256": "52ec8a1bf8256511e2a92613e0bb41ffefba3897f16fa958d7bb28c466dd4804",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-markdown/41ff24a6c775492c543b09228aeb98d1cd2b3a0f/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-objc",
+      "version": "3.0.2",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "9ca8bb556423fc176f0535e79d525f783a6684d3c9da81bf9d905303c129e1d2",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-objc",
+      "vcs_commit": "18802acf31d0b5c1c1d50bdbc9eb0e1636cab9ed",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "queries/folds.scm",
+          "sha256": "ab98525c9291c1d2bfc1047ef321cd34c754f965526b7f1c4dc00c2e1f643ebf"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "ce7e30b5aab3d659a096812d8c227e83cd9bbb60470eb44def45bd5cb7737386"
+        },
+        {
+          "path": "queries/indents.scm",
+          "sha256": "e721d3ecb16a6bb63c84329693d5756b63e1aa3d3732f03631921bfa0d13d536"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "567f5dabcabdf8287bd92a073397aa0646aef97770fa57c0b357f0e64ddee16d"
+        },
+        {
+          "path": "queries/locals.scm",
+          "sha256": "e721d3ecb16a6bb63c84329693d5756b63e1aa3d3732f03631921bfa0d13d536"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "0fe986d6025fe70686b485ab9fa7e0b8263bbe69af519a08cd531e98fe37490e"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-objc/18802acf31d0b5c1c1d50bdbc9eb0e1636cab9ed/LICENSE",
+          "sha256": "099c44248f8cf353123211318680e93465587c005a4b3730ce8cb5334de043d6",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-objc/18802acf31d0b5c1c1d50bdbc9eb0e1636cab9ed/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-puppet",
+      "version": "1.3.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "f258d076394303cf7b3ddba2204ab9b0c06ff091bb5b58b1d5b68b64eeb5f126",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-puppet",
+      "vcs_commit": "15f192929b7d317f5914de2b4accd37b349182a6",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "d6a5b8c17cd095a82210adc5cd3600105a67735b7bb5d4b2d60c8e00ae8b2beb"
+        },
+        {
+          "path": "queries/folds.scm",
+          "sha256": "c4f60d001a64a96f42e7c477db320bd579d4874ff7e3419951b773d4174ff586"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "d8540018a636f053d75cc9d82119d95620062c7e7ed14b6759cd657659bd242b"
+        },
+        {
+          "path": "queries/indents.scm",
+          "sha256": "abb0033d4cf3ff60fa76b93ca1f5821844e9c39351887e84b51b44318259620d"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "5144a4c2a2b233910a84a754e606928234b5f458d24b6975ca9dbced9335b1cc"
+        },
+        {
+          "path": "queries/locals.scm",
+          "sha256": "b2b6085f20bbee1a87d109a45218274de5861dc801724174dc80a52ffec3b178"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "c95adac79da899bea86357be960e0dfcf28311ee0f17edb44aaeed9053d21bbf"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-puppet/15f192929b7d317f5914de2b4accd37b349182a6/LICENSE",
+          "sha256": "099c44248f8cf353123211318680e93465587c005a4b3730ce8cb5334de043d6",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-puppet/15f192929b7d317f5914de2b4accd37b349182a6/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-toml-ng",
+      "version": "0.7.0",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "e9adc2c898ae49730e857d75be403da3f92bb81d8e37a2f918a08dd10de5ebb1",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-toml",
+      "vcs_commit": "64b56832c2cffe41758f28e05c756a3a98d16f41",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "ed5125db94891531c9fe79f50850a8694510cf0cf24794c28176b13766c09ed4"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "2fb5c61d33a70389312254c9c392e2c5dd6313d958d6e5f8f74cadd5e0811707"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "fe710cf103c58a843cadba4bc64f6bef1306c90421616ebce56c9120871e28db"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-toml/64b56832c2cffe41758f28e05c756a3a98d16f41/LICENSE",
+          "sha256": "b727eee929bee836e8102cecf749a795b199f291b58c885bcd81cae727ac5a46",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-toml/64b56832c2cffe41758f28e05c756a3a98d16f41/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-typescript",
+      "version": "0.23.2",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff",
+      "repository": "https://github.com/tree-sitter/tree-sitter-typescript",
+      "vcs_commit": "f975a621f4e7f532fe322e13c4f79495e0a7b2e7",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "e0c35adb819127bfd4f853fac5419e7d8ba44760246201d04a4a5ce0228a10c5"
+        },
+        {
+          "path": "queries/locals.scm",
+          "sha256": "c3680f9b56276fb2ccc9f1d5f4d03dbca5d64bdf3e6d52ce5a4ad342cec162d5"
+        },
+        {
+          "path": "queries/tags.scm",
+          "sha256": "b391288bcc71b513a5df7c9bb232d8bc7418d7e274b125aa0aa4bdd6121a0338"
+        },
+        {
+          "path": "tsx/grammar.js",
+          "sha256": "19b7bc89bac1dfbb64e01ca15ca52345056028c2582d71762efd675af947a0f6"
+        },
+        {
+          "path": "tsx/src/grammar.json",
+          "sha256": "f98a7830b67be266c9e9effb673a5fc154ad6aa26f87f7c6d4a9191e09d8b357"
+        },
+        {
+          "path": "typescript/grammar.js",
+          "sha256": "7e4109889b2ce2731dde89f82f545a12f1e54a286f72bc874f1aed9965c5d5ae"
+        },
+        {
+          "path": "typescript/src/grammar.json",
+          "sha256": "99dc4b95424dff47c89acb50d5d3f25b081b07eaff43994b7881dccd4186b214"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-typescript/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE",
+          "sha256": "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559",
+          "url": "https://raw.githubusercontent.com/tree-sitter/tree-sitter-typescript/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-zig",
+      "version": "1.1.2",
+      "spdx": "MIT",
+      "selected_license": "MIT",
+      "crate_checksum": "ab11fc124851b0db4dd5e55983bbd9631192e93238389dcd44521715e5d53e28",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-zig",
+      "vcs_commit": "b670c8df85a1568f498aa5c8cae42f51a90473c0",
+      "path_in_vcs": "",
+      "source_assets": [
+        {
+          "path": "grammar.js",
+          "sha256": "c4a524b2826f9484e5376a6c686af48ba52a8331f446de144754cb1ce11695cb"
+        },
+        {
+          "path": "queries/folds.scm",
+          "sha256": "e27dc66370e7f2dc344fff86e5e85b9a01694703bfbbdb663ad3e13afdf91c3f"
+        },
+        {
+          "path": "queries/highlights.scm",
+          "sha256": "27a7ffc77086ec6394c04e59b42f0da4c9d3c294a0225bc155c80305ee54ca86"
+        },
+        {
+          "path": "queries/indents.scm",
+          "sha256": "e97fa8bd0cefb0bc1fafe4cacf3a4e715304067d4765c5995c2742b71840a755"
+        },
+        {
+          "path": "queries/injections.scm",
+          "sha256": "6c68bd360ae39e7e04e64ca647d925a0eae1dc9ce98de6088b8af34956f5c6a0"
+        },
+        {
+          "path": "src/grammar.json",
+          "sha256": "83b0b4f6a58d5803aa4be2fdc4eeeecab8cbd5724543239e23ad06fc9abfafde"
+        }
+      ],
+      "files": [
+        {
+          "path": "third_party/licenses/tree-sitter-zig/b670c8df85a1568f498aa5c8cae42f51a90473c0/LICENSE",
+          "sha256": "0eea8dc45e89deeb03c7799bbbc7b4688f365fb274562f4540ecfebdea82e727",
+          "url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-zig/b670c8df85a1568f498aa5c8cae42f51a90473c0/LICENSE"
+        }
+      ]
+    }
+  ]
+}
