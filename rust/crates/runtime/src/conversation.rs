@@ -1169,13 +1169,11 @@ where
                                 )
                             } else {
                                 let mut tool_result = if extension_tool {
-                                    self.extensions.execute_result_with_context(
-                                        &tool_name, &input, context,
-                                    )
+                                    self.extensions
+                                        .execute_result_with_context(&tool_name, &input, context)
                                 } else {
-                                    self.tool_executor.execute_result_with_context(
-                                        &tool_name, &input, context,
-                                    )
+                                    self.tool_executor
+                                        .execute_result_with_context(&tool_name, &input, context)
                                 };
                                 if tool_result.timed_out
                                     && !extension_tool
@@ -1187,9 +1185,8 @@ where
                                 {
                                     std::thread::sleep(std::time::Duration::from_millis(500));
                                     if !context.is_cancelled() {
-                                        tool_result = self
-                                            .tool_executor
-                                            .execute_result_with_context(
+                                        tool_result =
+                                            self.tool_executor.execute_result_with_context(
                                                 &tool_name, &input, context,
                                             );
                                     }
@@ -2864,13 +2861,17 @@ mod tests {
         assert_eq!(*exec_count.lock().expect("lock"), 4);
         assert_eq!(summary.tool_results.len(), 5);
         let third_output = match &summary.tool_results[2].blocks[0] {
-            ContentBlock::ToolResult { output, is_error, .. } => (output.as_str(), *is_error),
+            ContentBlock::ToolResult {
+                output, is_error, ..
+            } => (output.as_str(), *is_error),
             other => panic!("unexpected block: {other:?}"),
         };
         assert!(third_output.0.contains("[Doom-Loop Warning]"));
         assert!(!third_output.1);
         let fifth_output = match &summary.tool_results[4].blocks[0] {
-            ContentBlock::ToolResult { output, is_error, .. } => (output.as_str(), *is_error),
+            ContentBlock::ToolResult {
+                output, is_error, ..
+            } => (output.as_str(), *is_error),
             other => panic!("unexpected block: {other:?}"),
         };
         assert!(fifth_output.0.contains("[Doom-Loop Guard]"));

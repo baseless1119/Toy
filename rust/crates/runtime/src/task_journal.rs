@@ -62,7 +62,9 @@ impl TaskJournal {
                     file.flush()?;
                 }
                 file.flush()?;
-                file.into_inner().map_err(io::IntoInnerError::into_error)?.sync_data()
+                file.into_inner()
+                    .map_err(io::IntoInnerError::into_error)?
+                    .sync_data()
             };
             if let Err(error) = run() {
                 eprintln!("task journal {}: {error}", path.display());

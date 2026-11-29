@@ -215,11 +215,9 @@ fn cached_memory_body(text: &str) -> CachedMemoryBody {
         }
         let body = match serde_json::from_str::<serde_json::Value>(text) {
             Ok(serde_json::Value::String(body)) => CachedMemoryBody::Markdown(Arc::from(body)),
-            Ok(value) if value.is_object() || value.is_array() => {
-                CachedMemoryBody::PrettyJson(Arc::from(
-                    serde_json::to_string_pretty(&value).unwrap_or_default(),
-                ))
-            }
+            Ok(value) if value.is_object() || value.is_array() => CachedMemoryBody::PrettyJson(
+                Arc::from(serde_json::to_string_pretty(&value).unwrap_or_default()),
+            ),
             _ => CachedMemoryBody::Markdown(Arc::from(text)),
         };
         let mut cache = cache.borrow_mut();
@@ -1113,9 +1111,7 @@ fn tool_details(ui: &mut egui::Ui, tool: &ToolView<'_>, id: egui::Id, t: &Tokens
     } else {
         2
     };
-    let mut active_tab = ui
-        .data(|d| d.get_temp::<u8>(tab_id))
-        .unwrap_or(default_tab);
+    let mut active_tab = ui.data(|d| d.get_temp::<u8>(tab_id)).unwrap_or(default_tab);
     if active_tab == 0 && diff.is_none() {
         active_tab = if has_output { 1 } else { 2 };
     }
@@ -1126,7 +1122,10 @@ fn tool_details(ui: &mut egui::Ui, tool: &ToolView<'_>, id: egui::Id, t: &Tokens
         ui.horizontal(|ui| {
             if diff.is_some()
                 && ui
-                    .selectable_label(active_tab == 0, RichText::new("变更").size(theme::TEXT_SMALL))
+                    .selectable_label(
+                        active_tab == 0,
+                        RichText::new("变更").size(theme::TEXT_SMALL),
+                    )
                     .clicked()
             {
                 active_tab = 0;
@@ -1134,14 +1133,20 @@ fn tool_details(ui: &mut egui::Ui, tool: &ToolView<'_>, id: egui::Id, t: &Tokens
             }
             if has_output
                 && ui
-                    .selectable_label(active_tab == 1, RichText::new("输出").size(theme::TEXT_SMALL))
+                    .selectable_label(
+                        active_tab == 1,
+                        RichText::new("输出").size(theme::TEXT_SMALL),
+                    )
                     .clicked()
             {
                 active_tab = 1;
                 ui.data_mut(|d| d.insert_temp(tab_id, 1u8));
             }
             if ui
-                .selectable_label(active_tab == 2, RichText::new("参数").size(theme::TEXT_SMALL))
+                .selectable_label(
+                    active_tab == 2,
+                    RichText::new("参数").size(theme::TEXT_SMALL),
+                )
                 .clicked()
             {
                 active_tab = 2;

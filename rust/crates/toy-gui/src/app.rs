@@ -1323,8 +1323,7 @@ impl ToyApp {
                         runtime::AgentEvent::CompactionEnd {
                             removed_message_count,
                         } => {
-                            if self.current_key().as_ref() == Some(&id)
-                                && removed_message_count > 0
+                            if self.current_key().as_ref() == Some(&id) && removed_message_count > 0
                             {
                                 self.status = format!(
                                     "已完成上下文压缩（已归档 {removed_message_count} 条早期消息）"
@@ -2067,7 +2066,9 @@ impl ToyApp {
 
     pub(crate) fn refresh_checkpoint_count(&mut self) {
         self.checkpoint_count = match (&self.project_root, &self.current_id) {
-            (Some(root), Some(id)) => runtime::list_checkpoints(root, id).map_or(0, |items| items.len()),
+            (Some(root), Some(id)) => {
+                runtime::list_checkpoints(root, id).map_or(0, |items| items.len())
+            }
             _ => 0,
         };
     }

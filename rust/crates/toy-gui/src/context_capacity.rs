@@ -310,13 +310,8 @@ pub(crate) fn published_capacity(model: &str) -> Option<u32> {
         "gpt-5.1" | "gpt-5.2" => Some(400_000),
         "gpt-5.4" => Some(1_050_000),
         "gpt-4.1" | "gpt-4.1-2025-04-14" | "gpt-4.1-mini" | "gpt-4.1-nano" => Some(1_047_576),
-        "gpt-4o"
-        | "gpt-4o-2024-08-06"
-        | "gpt-4o-mini"
-        | "deepseek-chat"
-        | "deepseek-reasoner"
-        | "kimi-k2"
-        | "qwen3-coder-plus" => Some(128_000),
+        "gpt-4o" | "gpt-4o-2024-08-06" | "gpt-4o-mini" | "deepseek-chat" | "deepseek-reasoner"
+        | "kimi-k2" | "qwen3-coder-plus" => Some(128_000),
         "gemini-2.5-pro"
         | "gemini-2.5-flash"
         | "deepseek-v4-flash"
@@ -338,9 +333,7 @@ fn published_output(model: &str) -> Option<u32> {
         | "claude-sonnet-4-20250514"
         | "claude-3-7-sonnet-20250219" => Some(64_000),
         "claude-opus-4-20250514" | "claude-opus-4-1-20250805" => Some(32_000),
-        "claude-3-5-sonnet-20241022"
-        | "claude-3-5-haiku-20241022"
-        | "deepseek-chat" => Some(8192),
+        "claude-3-5-sonnet-20241022" | "claude-3-5-haiku-20241022" | "deepseek-chat" => Some(8192),
         "gpt-4o" | "gpt-4o-2024-08-06" | "gpt-4o-mini" => Some(16_384),
         "gpt-4.1" | "gpt-4.1-2025-04-14" | "gpt-4.1-mini" | "gpt-4.1-nano" => Some(32_768),
         "gpt-5.1" | "gpt-5.2" | "gpt-5.4" => Some(128_000),

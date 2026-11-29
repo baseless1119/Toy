@@ -326,8 +326,11 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     let mut total_matches = 0usize;
     let offset_value = input.offset.unwrap_or(0);
     let explicit_limit = input.head_limit.unwrap_or(250);
-    let stop_after_files = (output_mode == "files_with_matches" && explicit_limit > 0)
-        .then(|| offset_value.saturating_add(explicit_limit).saturating_add(1));
+    let stop_after_files = (output_mode == "files_with_matches" && explicit_limit > 0).then(|| {
+        offset_value
+            .saturating_add(explicit_limit)
+            .saturating_add(1)
+    });
 
     let before_ctx = input.before.unwrap_or(context);
     let after_ctx = input.after.unwrap_or(context);
@@ -399,9 +402,8 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
                 }
             }
             if file_matched {
-                filenames.push(
-                    path_display.unwrap_or_else(|| file_path.to_string_lossy().into_owned()),
-                );
+                filenames
+                    .push(path_display.unwrap_or_else(|| file_path.to_string_lossy().into_owned()));
             }
             continue;
         }

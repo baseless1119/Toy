@@ -136,9 +136,9 @@ pub fn spawn_turn(request: TurnRequest, tx: Sender<UiEvent>, control: TurnContro
             request.session_id.clone(),
             request.user_input.clone(),
         )));
-        let prepared = control
-            .token()
-            .and_then(|cancel| prepare_conversation(&request, &tx, &cancel, Arc::clone(&checkpoint)));
+        let prepared = control.token().and_then(|cancel| {
+            prepare_conversation(&request, &tx, &cancel, Arc::clone(&checkpoint))
+        });
         let mut conversation = match prepared {
             Ok(conversation) => conversation,
             Err(error) => {
@@ -820,7 +820,9 @@ fn execute_read_only_direct(
         }
     })();
     let mut tool_result = match result {
-        Ok(output) => runtime::ToolResult::success(cap_tool_output(project_root, tool_name, &output)),
+        Ok(output) => {
+            runtime::ToolResult::success(cap_tool_output(project_root, tool_name, &output))
+        }
         Err(error) => runtime::ToolResult::error(cap_tool_output(project_root, tool_name, &error)),
     };
     tool_result.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -947,7 +949,13 @@ fn offload_tool_output(
     prune_offloaded_outputs(&dir, MAX_RETAINED_OFFLOAD_FILES);
     let safe_name: String = tool_name
         .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' })
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
         .collect();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

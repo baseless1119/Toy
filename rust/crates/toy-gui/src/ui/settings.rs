@@ -166,7 +166,8 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
         });
     }
     if save {
-        let validate_api = app.settings_section == 0 || api_fields_changed(&app.settings, &app.draft);
+        let validate_api =
+            app.settings_section == 0 || api_fields_changed(&app.settings, &app.draft);
         let transport_err = if validate_api {
             crate::client::validate_transport(&app.draft).err()
         } else {
@@ -516,9 +517,13 @@ fn connection_test_bar(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
             .add_enabled(
                 !running,
                 egui::Button::new(
-                    RichText::new(if running { "测试中…" } else { "测试连接" })
-                        .size(theme::TEXT_SMALL)
-                        .color(t.text),
+                    RichText::new(if running {
+                        "测试中…"
+                    } else {
+                        "测试连接"
+                    })
+                    .size(theme::TEXT_SMALL)
+                    .color(t.text),
                 )
                 .fill(t.bg_elevated)
                 .stroke(Stroke::new(1.0, t.border))
@@ -590,7 +595,9 @@ fn run_connection_test(settings: &crate::settings::Settings) -> Result<String, S
         (Some(ctx), Some(out)) => Ok(format!("连接成功 · 窗口 {ctx} / 回复上限 {out} tokens")),
         (Some(ctx), None) => Ok(format!("连接成功 · 已识别上下文窗口 {ctx} tokens")),
         (None, Some(out)) => Ok(format!("连接成功 · 已识别回复上限 {out} tokens")),
-        (None, None) => Ok("接口可达（该服务未在 /models 返回容量字段，将使用内置规格或保守预算）".into()),
+        (None, None) => {
+            Ok("接口可达（该服务未在 /models 返回容量字段，将使用内置规格或保守预算）".into())
+        }
     }
 }
 
@@ -969,7 +976,11 @@ fn model_section(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
             app.settings.show_thinking = app.draft.show_thinking;
             let _ = app.settings.save();
         }
-        help(ui, "开启后，模型返回的思考内容会以折叠面板展示（即时生效）。", t);
+        help(
+            ui,
+            "开启后，模型返回的思考内容会以折叠面板展示（即时生效）。",
+            t,
+        );
     });
 }
 
@@ -1174,14 +1185,20 @@ fn appearance_section(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.horizontal(|ui| {
             let mut changed = false;
             if ui
-                .selectable_label(!app.draft.send_with_ctrl_enter, "Enter 发送 · Shift+Enter 换行")
+                .selectable_label(
+                    !app.draft.send_with_ctrl_enter,
+                    "Enter 发送 · Shift+Enter 换行",
+                )
                 .clicked()
             {
                 app.draft.send_with_ctrl_enter = false;
                 changed = true;
             }
             if ui
-                .selectable_label(app.draft.send_with_ctrl_enter, "Ctrl+Enter 发送 · Enter 换行")
+                .selectable_label(
+                    app.draft.send_with_ctrl_enter,
+                    "Ctrl+Enter 发送 · Enter 换行",
+                )
                 .clicked()
             {
                 app.draft.send_with_ctrl_enter = true;

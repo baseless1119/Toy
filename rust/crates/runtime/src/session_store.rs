@@ -809,7 +809,9 @@ mod tests {
     fn list_sessions_cache_stays_coherent_across_updates_renames_and_deletes() {
         let root = temp_root();
         let (id, mut session) = create_session(&root, None).expect("create session");
-        session.messages.push(ConversationMessage::user_text("first prompt"));
+        session
+            .messages
+            .push(ConversationMessage::user_text("first prompt"));
         let mut tree = crate::SessionTree::from_linear_session(&session);
         super::save_session_state(&root, &id, &mut tree).expect("save initial state");
 

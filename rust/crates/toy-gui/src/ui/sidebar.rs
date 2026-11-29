@@ -45,12 +45,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                         1.4,
                     );
                 }
-                ui.label(
-                    RichText::new("Toy")
-                        .size(15.0)
-                        .strong()
-                        .color(t.text),
-                );
+                ui.label(RichText::new("Toy").size(15.0).strong().color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::ui::icon_button_sized(ui, Icon::Folder, 28.0, &t)
                         .on_hover_text("打开项目")

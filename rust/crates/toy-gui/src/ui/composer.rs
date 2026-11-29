@@ -151,7 +151,9 @@ fn render_inline_completion(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Toke
         let lower = slash.to_ascii_lowercase();
         let matches: Vec<&SlashItem> = SLASH_COMMANDS
             .iter()
-            .filter(|item| item.command.starts_with(&lower) || item.description.contains(&slash[1..]))
+            .filter(|item| {
+                item.command.starts_with(&lower) || item.description.contains(&slash[1..])
+            })
             .collect();
         if matches.is_empty() {
             return false;
@@ -193,10 +195,8 @@ fn render_inline_completion(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Toke
                 ui.set_width(ui.available_width());
                 for (index, item) in matches.iter().enumerate() {
                     let is_sel = index == selected;
-                    let (rect, row) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 26.0),
-                        Sense::click(),
-                    );
+                    let (rect, row) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
                     if is_sel {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(6), t.accent_soft);
@@ -293,10 +293,8 @@ fn render_inline_completion(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Toke
                 for (index, &file_idx) in matches.iter().enumerate() {
                     let path = &app.project_files[file_idx];
                     let is_sel = index == selected;
-                    let (rect, row) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 24.0),
-                        Sense::click(),
-                    );
+                    let (rect, row) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
                     if is_sel {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(6), t.accent_soft);
