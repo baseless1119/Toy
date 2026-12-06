@@ -131,7 +131,7 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// Hide the console window that Windows flashes when a GUI process spawns a
 /// child process. No-op on other platforms.
-pub(crate) fn hide_console_window(command: &mut std::process::Command) {
+pub fn hide_console_window(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

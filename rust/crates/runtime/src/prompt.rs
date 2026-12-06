@@ -1,8 +1,11 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::config::{ConfigError, ConfigLoader, RuntimeConfig};
 
@@ -137,7 +140,10 @@ impl ProjectContext {
     ) -> std::io::Result<Self> {
         let mut context = Self::discover(cwd, current_date)?;
         context.git_status = read_git_status(&context.cwd);
-        context.git_diff = read_git_diff(&context.cwd);
+        context.git_diff = context
+            .git_status
+            .as_deref()
+            .and_then(|status| read_git_diff_for_status(&context.cwd, status));
         Ok(context)
     }
 }
@@ -292,18 +298,11 @@ fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Re
     }
 }
 
+const GIT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_GIT_CAPTURE_BYTES: usize = 256 * 1024;
+
 fn read_git_status(cwd: &Path) -> Option<String> {
-    let mut command = Command::new("git");
-    crate::hide_console_window(&mut command);
-    let output = command
-        .args(["--no-optional-locks", "status", "--short", "--branch"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
+    let stdout = read_git_output(cwd, &["status", "--short", "--branch"])?;
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         None
@@ -312,17 +311,66 @@ fn read_git_status(cwd: &Path) -> Option<String> {
     }
 }
 
-fn read_git_diff(cwd: &Path) -> Option<String> {
-    let mut sections = Vec::new();
+fn parse_git_status_changes(status: &str) -> (bool, bool) {
+    let mut has_staged = false;
+    let mut has_unstaged = false;
+    for line in status.lines() {
+        if line.starts_with("## ") || line.is_empty() {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() < 2 {
+            continue;
+        }
+        let x = bytes[0];
+        let y = bytes[1];
+        if (x == b'?' && y == b'?') || (x == b'!' && y == b'!') {
+            continue;
+        }
+        if x != b' ' {
+            has_staged = true;
+        }
+        if y != b' ' {
+            has_unstaged = true;
+        }
+        if has_staged && has_unstaged {
+            break;
+        }
+    }
+    (has_staged, has_unstaged)
+}
 
-    let staged = read_git_output(cwd, &["diff", "--cached"])?;
-    if !staged.trim().is_empty() {
-        sections.push(format!("Staged changes:\n{}", staged.trim_end()));
+fn read_git_diff_for_status(cwd: &Path, status: &str) -> Option<String> {
+    let (has_staged, has_unstaged) = parse_git_status_changes(status);
+    if !has_staged && !has_unstaged {
+        return None;
     }
 
-    let unstaged = read_git_output(cwd, &["diff"])?;
-    if !unstaged.trim().is_empty() {
-        sections.push(format!("Unstaged changes:\n{}", unstaged.trim_end()));
+    let (staged, unstaged) = if has_staged && has_unstaged {
+        std::thread::scope(|scope| {
+            let staged_handle = scope.spawn(|| read_git_output(cwd, &["diff", "--cached"]));
+            let unstaged_handle = scope.spawn(|| read_git_output(cwd, &["diff"]));
+            (
+                staged_handle.join().ok().flatten(),
+                unstaged_handle.join().ok().flatten(),
+            )
+        })
+    } else if has_staged {
+        (read_git_output(cwd, &["diff", "--cached"]), None)
+    } else {
+        (None, read_git_output(cwd, &["diff"]))
+    };
+
+    let mut sections = Vec::new();
+    if let Some(staged) = staged {
+        if !staged.trim().is_empty() {
+            sections.push(format!("Staged changes:\n{}", staged.trim_end()));
+        }
+    }
+    if let Some(unstaged) = unstaged {
+        if !unstaged.trim().is_empty() {
+            sections.push(format!("Unstaged changes:\n{}", unstaged.trim_end()));
+        }
     }
 
     if sections.is_empty() {
@@ -335,11 +383,57 @@ fn read_git_diff(cwd: &Path) -> Option<String> {
 fn read_git_output(cwd: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
     crate::hide_console_window(&mut command);
-    let output = command.args(args).current_dir(cwd).output().ok()?;
-    if !output.status.success() {
+    command
+        .arg("--no-optional-locks")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = stdout;
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buf) {
+            if count == 0 {
+                break;
+            }
+            let remaining = MAX_GIT_CAPTURE_BYTES.saturating_sub(captured.len());
+            if remaining > 0 {
+                captured.extend_from_slice(&buf[..count.min(remaining)]);
+            }
+        }
+        let _ = tx.send(captured);
+    });
+
+    let deadline = Instant::now() + GIT_SNAPSHOT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+    let bytes = rx.recv_timeout(Duration::from_millis(250)).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn render_project_context(project_context: &ProjectContext) -> String {
@@ -1099,6 +1193,26 @@ mod tests {
         assert!(diff.contains("tracked.txt"));
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn parse_git_status_changes_distinguishes_clean_staged_and_unstaged() {
+        assert_eq!(
+            super::parse_git_status_changes("## main...origin/main\n?? untracked.txt\n"),
+            (false, false)
+        );
+        assert_eq!(
+            super::parse_git_status_changes("## main\nM  staged.rs\n"),
+            (true, false)
+        );
+        assert_eq!(
+            super::parse_git_status_changes("## main\n M unstaged.rs\n"),
+            (false, true)
+        );
+        assert_eq!(
+            super::parse_git_status_changes("## main\nMM both.rs\n"),
+            (true, true)
+        );
     }
 
     #[test]

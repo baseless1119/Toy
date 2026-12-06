@@ -125,7 +125,7 @@ impl TaskJournal {
 }
 
 /// 保留目录内最新的 `max_keep` 个文件，静默清理更早的日志文件（忽略被占用的文件）。
-fn prune_old_files(dir: &Path, max_keep: usize) {
+pub(crate) fn prune_old_files(dir: &Path, max_keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

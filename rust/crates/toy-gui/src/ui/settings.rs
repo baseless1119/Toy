@@ -436,19 +436,24 @@ fn api_section(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
+enum PresetListAction {
+    Builtin(usize),
+    Custom(usize),
+    CreateNew,
+    RestoreHidden,
+}
+
 fn preset_list(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
-    let customs = app.draft.custom_presets.clone();
+    let mut action = None;
     for (index, preset) in PRESETS.iter().enumerate() {
         if app.draft.preset_removed(preset.name) {
             continue;
         }
         if preset_chip(ui, preset.name, app.preset_index == index, t) {
-            sync_selected_preset(app);
-            app.preset_index = index;
-            app.draft.apply_builtin_preset(preset);
+            action = Some(PresetListAction::Builtin(index));
         }
     }
-    for (offset, preset) in customs.iter().enumerate() {
+    for (offset, preset) in app.draft.custom_presets.iter().enumerate() {
         let index = PRESETS.len() + offset;
         let name = if preset.name.trim().is_empty() {
             "未命名"
@@ -456,38 +461,57 @@ fn preset_list(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
             preset.name.trim()
         };
         if preset_chip(ui, name, app.preset_index == index, t) {
-            sync_selected_preset(app);
-            app.preset_index = index;
-            app.draft.apply_custom_preset(preset);
+            action = Some(PresetListAction::Custom(offset));
         }
     }
     if preset_chip(ui, "＋ 新建预设", false, t) {
-        sync_selected_preset(app);
-        let count = customs.len() + 1;
-        app.draft
-            .custom_presets
-            .push(crate::settings::CustomPreset {
-                name: format!("自定义 {count}"),
-                additional_models: String::new(),
-                base_url: app.draft.base_url.clone(),
-                model: app.draft.model.clone(),
-                token: app.draft.token.clone(),
-                token_kind: app.draft.token_kind,
-                accept_invalid_certs: app.draft.accept_invalid_certs,
-                protocol: app.draft.protocol,
-                user_agent: app.draft.user_agent.clone(),
-                ca_cert_path: app.draft.ca_cert_path.clone(),
-                no_proxy: app.draft.no_proxy,
-                endpoint_kind: app.draft.endpoint_kind,
-                client_id: app.draft.client_id.clone(),
-            });
-        app.preset_index = PRESETS.len() + count - 1;
+        action = Some(PresetListAction::CreateNew);
     }
     if !app.draft.hidden_presets.is_empty() {
         ui.add_space(6.0);
         if crate::ui::ghost_button(ui, "恢复已隐藏的内置预设", true, t).clicked() {
+            action = Some(PresetListAction::RestoreHidden);
+        }
+    }
+    match action {
+        Some(PresetListAction::Builtin(index)) => {
+            sync_selected_preset(app);
+            app.preset_index = index;
+            app.draft.apply_builtin_preset(&PRESETS[index]);
+        }
+        Some(PresetListAction::Custom(offset)) => {
+            sync_selected_preset(app);
+            app.preset_index = PRESETS.len() + offset;
+            if let Some(preset) = app.draft.custom_presets.get(offset).cloned() {
+                app.draft.apply_custom_preset(&preset);
+            }
+        }
+        Some(PresetListAction::CreateNew) => {
+            sync_selected_preset(app);
+            let count = app.draft.custom_presets.len() + 1;
+            app.draft
+                .custom_presets
+                .push(crate::settings::CustomPreset {
+                    name: format!("自定义 {count}"),
+                    additional_models: String::new(),
+                    base_url: app.draft.base_url.clone(),
+                    model: app.draft.model.clone(),
+                    token: app.draft.token.clone(),
+                    token_kind: app.draft.token_kind,
+                    accept_invalid_certs: app.draft.accept_invalid_certs,
+                    protocol: app.draft.protocol,
+                    user_agent: app.draft.user_agent.clone(),
+                    ca_cert_path: app.draft.ca_cert_path.clone(),
+                    no_proxy: app.draft.no_proxy,
+                    endpoint_kind: app.draft.endpoint_kind,
+                    client_id: app.draft.client_id.clone(),
+                });
+            app.preset_index = PRESETS.len() + count - 1;
+        }
+        Some(PresetListAction::RestoreHidden) => {
             app.draft.hidden_presets.clear();
         }
+        None => {}
     }
 }
 

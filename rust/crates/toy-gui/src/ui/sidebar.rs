@@ -154,6 +154,31 @@ enum ProjectAction {
     Remove,
 }
 
+enum SidebarAction {
+    OpenProject(std::path::PathBuf),
+    ToggleProject {
+        root: std::path::PathBuf,
+        collapsed: bool,
+    },
+    NewSession {
+        root: std::path::PathBuf,
+        has_sessions: bool,
+    },
+    RemoveProject(std::path::PathBuf),
+    SelectSession {
+        root: std::path::PathBuf,
+        session_id: String,
+    },
+    RenameSession {
+        root: std::path::PathBuf,
+        session_id: String,
+    },
+    DeleteSession {
+        root: std::path::PathBuf,
+        session_id: String,
+    },
+}
+
 fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     if app.projects.is_empty() {
         ui.add_space(18.0);
@@ -165,12 +190,15 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
         return;
     }
     let query = app.session_filter.trim().to_lowercase();
+    let now = unix_now_secs();
     let mut visible = false;
-    for project in app.projects.clone() {
+    let mut pending: Option<SidebarAction> = None;
+
+    for project in &app.projects {
         let root = &project.root;
         let path = crate::projects::display_path(root);
-        if !query.is_empty()
-            && !path.to_lowercase().contains(&query)
+        let path_matches = query.is_empty() || path.to_lowercase().contains(&query);
+        if !path_matches
             && !project
                 .sessions
                 .iter()
@@ -179,47 +207,61 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
             continue;
         }
         visible = true;
-        let collapsed = query.is_empty()
-            && app
-                .settings
+        let collapsed = query.is_empty() && {
+            let root_key = root.to_string_lossy();
+            app.settings
                 .collapsed_projects
-                .contains(&root.to_string_lossy().into_owned());
+                .iter()
+                .any(|entry| entry == root_key.as_ref())
+        };
         let action = ui
-            .push_id(root, |ui| project_header(app, ui, &project, collapsed, t))
+            .push_id(root, |ui| project_header(app, ui, project, collapsed, t))
             .inner;
         if let Some(action) = action {
-            match action {
-                ProjectAction::Open => {
-                    app.activate_project(root);
-                }
-                ProjectAction::Toggle => app.set_project_collapsed(root, !collapsed),
-                ProjectAction::NewSession => {
-                    let already_open = app.project_root.as_ref() == Some(root);
-                    if app.activate_project(root) && (already_open || !project.sessions.is_empty())
-                    {
-                        app.new_session();
-                    }
-                }
-                ProjectAction::Remove => app.pending_remove_project = Some(root.clone()),
-            }
-            return;
+            pending = Some(match action {
+                ProjectAction::Open => SidebarAction::OpenProject(root.clone()),
+                ProjectAction::Toggle => SidebarAction::ToggleProject {
+                    root: root.clone(),
+                    collapsed,
+                },
+                ProjectAction::NewSession => SidebarAction::NewSession {
+                    root: root.clone(),
+                    has_sessions: !project.sessions.is_empty(),
+                },
+                ProjectAction::Remove => SidebarAction::RemoveProject(root.clone()),
+            });
+            break;
         }
         if !collapsed {
-            ui.indent(("project_sessions", root), |ui| {
-                if let Some(error) = &project.error {
-                    ui.label(RichText::new(error).size(theme::TEXT_SMALL).color(t.danger));
-                } else if project.sessions.is_empty() {
-                    ui.label(
-                        RichText::new("还没有会话，点击 + 新建")
-                            .size(theme::TEXT_SMALL)
-                            .color(t.text_faint),
-                    );
-                } else {
-                    session_list(app, ui, root, &project.sessions, t);
-                }
-            });
+            let session_filter = if path_matches { "" } else { query.as_str() };
+            let session_action = ui
+                .indent(("project_sessions", root), |ui| {
+                    if let Some(error) = &project.error {
+                        ui.label(RichText::new(error).size(theme::TEXT_SMALL).color(t.danger));
+                        None
+                    } else if project.sessions.is_empty() {
+                        ui.label(
+                            RichText::new("还没有会话，点击 + 新建")
+                                .size(theme::TEXT_SMALL)
+                                .color(t.text_faint),
+                        );
+                        None
+                    } else {
+                        session_list(app, ui, root, &project.sessions, session_filter, now, t)
+                    }
+                })
+                .inner;
+            if let Some(action) = session_action {
+                pending = Some(action);
+                break;
+            }
         }
         ui.add_space(8.0);
+    }
+
+    if let Some(action) = pending {
+        apply_sidebar_action(app, action);
+        return;
     }
     if !visible {
         ui.label(
@@ -227,6 +269,41 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                 .size(theme::TEXT_SMALL)
                 .color(t.text_faint),
         );
+    }
+}
+
+fn apply_sidebar_action(app: &mut ToyApp, action: SidebarAction) {
+    match action {
+        SidebarAction::OpenProject(root) => {
+            app.activate_project(&root);
+        }
+        SidebarAction::ToggleProject { root, collapsed } => {
+            app.set_project_collapsed(&root, !collapsed);
+        }
+        SidebarAction::NewSession { root, has_sessions } => {
+            let already_open = app.project_root.as_ref() == Some(&root);
+            if app.activate_project(&root) && (already_open || has_sessions) {
+                app.new_session();
+            }
+        }
+        SidebarAction::RemoveProject(root) => {
+            app.pending_remove_project = Some(root);
+        }
+        SidebarAction::SelectSession { root, session_id } => {
+            if app.activate_project(&root) {
+                app.select_session(&session_id);
+            }
+        }
+        SidebarAction::RenameSession { root, session_id } => {
+            if app.activate_project(&root) {
+                app.begin_rename_session(&session_id);
+            }
+        }
+        SidebarAction::DeleteSession { root, session_id } => {
+            if app.activate_project(&root) {
+                app.pending_delete_session = Some(session_id);
+            }
+        }
     }
 }
 
@@ -418,43 +495,22 @@ fn search_box(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 fn session_list(
-    app: &mut ToyApp,
+    app: &ToyApp,
     ui: &mut egui::Ui,
     root: &std::path::Path,
     summaries: &[SessionSummary],
+    filter: &str,
+    now: i64,
     t: &Tokens,
-) {
-    let query = app.session_filter.trim().to_lowercase();
-    let filter = if crate::projects::display_path(root)
-        .to_lowercase()
-        .contains(&query)
-    {
-        String::new()
-    } else {
-        query
-    };
-    let sessions = summaries
-        .iter()
-        .filter(|summary| filter.is_empty() || summary.title.to_lowercase().contains(&filter))
-        .cloned()
-        .collect::<Vec<_>>();
-
-    if sessions.is_empty() {
-        ui.add_space(18.0);
-        ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new("没有匹配的会话")
-                    .size(theme::TEXT_SMALL)
-                    .color(t.text_faint),
-            );
-        });
-        return;
-    }
-
-    let mut changed = false;
+) -> Option<SidebarAction> {
+    let mut matched = false;
     let mut current_bucket = None;
-    for summary in &sessions {
-        let bucket = bucket_of(summary.updated_at);
+    for summary in summaries {
+        if !filter.is_empty() && !summary.title.to_lowercase().contains(filter) {
+            continue;
+        }
+        matched = true;
+        let bucket = bucket_of(summary.updated_at, now);
         if current_bucket != Some(bucket) {
             if current_bucket.is_some() {
                 ui.add_space(7.0);
@@ -468,22 +524,31 @@ fn session_list(
             ui.add_space(3.0);
             current_bucket = Some(bucket);
         }
-        session_row(app, ui, root, summary, t, &mut changed);
-        if changed {
-            break;
+        if let Some(action) = session_row(app, ui, root, summary, t) {
+            return Some(action);
         }
     }
+    if !matched {
+        ui.add_space(18.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("没有匹配的会话")
+                    .size(theme::TEXT_SMALL)
+                    .color(t.text_faint),
+            );
+        });
+    }
+    None
 }
 
 #[allow(clippy::too_many_lines)]
 fn session_row(
-    app: &mut ToyApp,
+    app: &ToyApp,
     ui: &mut egui::Ui,
     root: &std::path::Path,
     summary: &SessionSummary,
     t: &Tokens,
-    changed: &mut bool,
-) {
+) -> Option<SidebarAction> {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     let selected = app.project_root.as_deref() == Some(root)
@@ -521,7 +586,8 @@ fn session_row(
 
     let session_running = app
         .turns
-        .contains_key(&(root.to_path_buf(), summary.id.clone()));
+        .keys()
+        .any(|(path, id)| path == root && id == &summary.id);
     let delete_zone = if hovered && !session_running {
         Some(Rect::from_center_size(
             egui::pos2(rect.right() - 17.0, rect.center().y),
@@ -601,19 +667,17 @@ fn session_row(
     }
 
     if rename_clicked {
-        if app.activate_project(root) {
-            app.begin_rename_session(&summary.id);
-        }
-        *changed = true;
-        return;
+        return Some(SidebarAction::RenameSession {
+            root: root.to_path_buf(),
+            session_id: summary.id.clone(),
+        });
     }
 
     if delete_clicked {
-        if app.activate_project(root) {
-            app.pending_delete_session = Some(summary.id.clone());
-        }
-        *changed = true;
-        return;
+        return Some(SidebarAction::DeleteSession {
+            root: root.to_path_buf(),
+            session_id: summary.id.clone(),
+        });
     }
 
     let pointer_over_actions = [delete_zone, rename_zone]
@@ -627,19 +691,22 @@ fn session_row(
                     .is_some_and(|pos| zone.contains(pos))
             })
         });
-    if response.double_clicked() {
-        if app.activate_project(root) {
-            app.begin_rename_session(&summary.id);
-        }
-        *changed = true;
+    let action = if response.double_clicked() {
+        Some(SidebarAction::RenameSession {
+            root: root.to_path_buf(),
+            session_id: summary.id.clone(),
+        })
     } else if response.clicked() && !pointer_over_actions {
-        if app.activate_project(root) {
-            app.select_session(&summary.id);
-        }
-        *changed = true;
-    }
+        Some(SidebarAction::SelectSession {
+            root: root.to_path_buf(),
+            session_id: summary.id.clone(),
+        })
+    } else {
+        None
+    };
     response.on_hover_cursor(CursorIcon::PointingHand);
     ui.add_space(2.0);
+    action
 }
 
 fn fit_title(ui: &egui::Ui, title: &str, max_width: f32) -> String {
@@ -650,26 +717,41 @@ fn fit_title(ui: &egui::Ui, title: &str, max_width: f32) -> String {
     if galley.size().x <= max_width {
         return title.to_owned();
     }
-    let mut chars = title.chars().collect::<Vec<_>>();
-    while !chars.is_empty() {
-        chars.pop();
-        let candidate = format!("{}…", chars.iter().collect::<String>());
+    let boundaries: Vec<usize> = title.char_indices().map(|(index, _)| index).collect();
+    if boundaries.is_empty() {
+        return String::new();
+    }
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    let mut best: Option<String> = None;
+    let mut candidate = String::with_capacity(title.len() + '…'.len_utf8());
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        candidate.clear();
+        candidate.push_str(&title[..boundaries[mid]]);
+        candidate.push('…');
         let galley = ui
             .painter()
             .layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE);
         if galley.size().x <= max_width {
-            return candidate;
+            best = Some(candidate.clone());
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    "…".to_string()
+    best.unwrap_or_else(|| "…".to_string())
 }
 
-fn bucket_of(timestamp: i64) -> u8 {
-    let now = std::time::SystemTime::now()
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| {
             i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        });
+        })
+}
+
+fn bucket_of(timestamp: i64, now: i64) -> u8 {
     let delta = now.saturating_sub(timestamp);
     if delta < 86_400 {
         0

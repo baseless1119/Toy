@@ -23,6 +23,10 @@ const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_RETRIES: u32 = 2;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+const MAX_RETRY_AFTER_SECS_F64: f64 = 60.0;
 
 /// 接口使用的协议。OpenAI 兼容服务会先在本地转换成 Anthropic 结构。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -153,7 +157,7 @@ impl AnthropicClient {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: default_http_client(),
             auth: AuthSource::ApiKey(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_string(),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -170,7 +174,7 @@ impl AnthropicClient {
     #[must_use]
     pub fn from_auth(auth: AuthSource) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: default_http_client(),
             auth,
             base_url: DEFAULT_BASE_URL.to_string(),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -277,7 +281,9 @@ impl AnthropicClient {
     }
 
     fn rebuild_http_client(&mut self) -> Result<(), ApiError> {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .tcp_keepalive(DEFAULT_TCP_KEEPALIVE);
         if self.no_proxy {
             builder = builder.no_proxy();
         }
@@ -422,13 +428,17 @@ impl AnthropicClient {
             } else {
                 self.send_raw_request(call).await
             };
+            let mut retry_after_hint = None;
             match request_result {
-                Ok(response) => match expect_success(response).await {
+                Ok(response) => match expect_success_with_retry_after(response).await {
                     Ok(response) => return Ok(response),
-                    Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
+                    Err((error, retry_after))
+                        if error.is_retryable() && attempts <= self.max_retries + 1 =>
+                    {
                         last_error = Some(error);
+                        retry_after_hint = retry_after;
                     }
-                    Err(error) => return Err(error),
+                    Err((error, _)) => return Err(error),
                 },
                 Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
                     last_error = Some(error);
@@ -440,7 +450,7 @@ impl AnthropicClient {
                 break;
             }
 
-            let backoff = self.backoff_for_attempt(attempts)?;
+            let backoff = self.retry_delay_for_attempt(attempts, retry_after_hint)?;
             if let Some(context) = context {
                 tokio::select! {
                     () = tokio::time::sleep(backoff) => {}
@@ -598,6 +608,15 @@ impl AnthropicClient {
         }
     }
 
+    fn retry_delay_for_attempt(
+        &self,
+        attempt: u32,
+        retry_after: Option<Duration>,
+    ) -> Result<Duration, ApiError> {
+        let backoff = self.backoff_for_attempt(attempt)?;
+        Ok(retry_after.map_or(backoff, |hint| hint.max(backoff).min(self.max_backoff)))
+    }
+
     fn backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {
         let Some(multiplier) = 1_u32.checked_shl(attempt.saturating_sub(1)) else {
             return Err(ApiError::BackoffOverflow {
@@ -610,6 +629,14 @@ impl AnthropicClient {
             .checked_mul(multiplier)
             .map_or(self.max_backoff, |delay| delay.min(self.max_backoff)))
     }
+}
+
+fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 fn read_env_non_empty(key: &str) -> Result<Option<String>, ApiError> {
@@ -827,11 +854,20 @@ fn synthetic_events(response: &MessageResponse) -> Vec<StreamEvent> {
 }
 
 async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response, ApiError> {
+    expect_success_with_retry_after(response)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+async fn expect_success_with_retry_after(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, (ApiError, Option<Duration>)> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
 
+    let retry_after = retry_after_from_headers(response.headers());
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     // 上下文窗口耗尽、Codex 本轮等待超时都属于"线程状态已不可信"：
@@ -840,17 +876,39 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         && !is_context_overflow_body(&body)
         && !is_gateway_turn_timeout(&body);
 
-    Err(ApiError::Api {
-        status,
-        error_type: parsed_error
-            .as_ref()
-            .map(|error| error.error.error_type.clone()),
-        message: parsed_error
-            .as_ref()
-            .map(|error| error.error.message.clone()),
-        body,
-        retryable,
-    })
+    Err((
+        ApiError::Api {
+            status,
+            error_type: parsed_error
+                .as_ref()
+                .map(|error| error.error.error_type.clone()),
+            message: parsed_error
+                .as_ref()
+                .map(|error| error.error.message.clone()),
+            body,
+            retryable,
+        },
+        retry_after,
+    ))
+}
+
+fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECS)));
+    }
+    if let Ok(seconds) = raw.parse::<f64>() {
+        if seconds.is_finite() && seconds >= 0.0 {
+            return Some(Duration::from_secs_f64(
+                seconds.min(MAX_RETRY_AFTER_SECS_F64),
+            ));
+        }
+    }
+    None
 }
 
 const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
@@ -996,6 +1054,61 @@ mod tests {
         assert_eq!(
             client.backoff_for_attempt(3).expect("attempt 3"),
             Duration::from_millis(25)
+        );
+    }
+
+    #[test]
+    fn retry_after_header_parses_seconds_and_respects_max_backoff() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "3".parse().expect("valid header"),
+        );
+        assert_eq!(
+            super::retry_after_from_headers(&headers),
+            Some(Duration::from_secs(3))
+        );
+
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "1.5".parse().expect("valid header"),
+        );
+        assert_eq!(
+            super::retry_after_from_headers(&headers),
+            Some(Duration::from_millis(1500))
+        );
+
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "999".parse().expect("valid header"),
+        );
+        assert_eq!(
+            super::retry_after_from_headers(&headers),
+            Some(Duration::from_secs(60))
+        );
+
+        let client = AnthropicClient::new("test-key").with_retry_policy(
+            3,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            client
+                .retry_delay_for_attempt(1, Some(Duration::from_secs(3)))
+                .expect("retry delay"),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            client
+                .retry_delay_for_attempt(1, Some(Duration::from_secs(10)))
+                .expect("clamped delay"),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            client
+                .retry_delay_for_attempt(1, Some(Duration::from_millis(50)))
+                .expect("floor backoff"),
+            Duration::from_millis(200)
         );
     }
 

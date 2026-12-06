@@ -1247,7 +1247,7 @@ struct SearchHit {
 
 fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
+    let client = shared_http_client()?;
     let request_url = normalize_fetch_url(&input.url)?;
     let response = client
         .get(request_url.clone())
@@ -1264,7 +1264,7 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let body = response.text().map_err(|error| error.to_string())?;
+    let body = read_response_text_bounded(response, MAX_WEB_RESPONSE_BYTES)?;
     let bytes = body.len();
     let normalized = normalize_fetched_content(&body, &content_type);
     let result = summarize_web_fetch(&final_url, &input.prompt, &normalized, &body, &content_type);
@@ -1281,7 +1281,7 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
 
 fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
+    let client = shared_http_client()?;
     let search_url = build_search_url(&input.query)?;
     let response = client
         .get(search_url)
@@ -1289,7 +1289,7 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String>
         .map_err(|error| error.to_string())?;
 
     let final_url = response.url().clone();
-    let html = response.text().map_err(|error| error.to_string())?;
+    let html = read_response_text_bounded(response, MAX_WEB_RESPONSE_BYTES)?;
     let mut hits = extract_search_hits(&html);
 
     if hits.is_empty() && final_url.host_str().is_some() {
@@ -1333,13 +1333,37 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String>
     })
 }
 
-fn build_http_client() -> Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("toy-tools/0.2")
-        .build()
-        .map_err(|error| error.to_string())
+const MAX_WEB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOOL_PIPE_BYTES: usize = 16 * 1024 * 1024;
+
+fn shared_http_client() -> Result<&'static Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .user_agent("toy-tools/0.2")
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn read_response_text_bounded(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    response
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, String> {
@@ -2655,11 +2679,33 @@ fn normalize_subagent_type(subagent_type: Option<&str>) -> String {
 }
 
 fn iso8601_now() -> String {
-    std::time::SystemTime::now()
+    let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
-        .to_string()
+        .as_secs();
+    format_unix_secs_iso8601(unix_secs)
+}
+
+fn format_unix_secs_iso8601(unix_secs: u64) -> String {
+    let days = i64::try_from(unix_secs / 86_400).unwrap_or(0);
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC, days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2938,20 +2984,24 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
     if input.code.trim().is_empty() {
         return Err(String::from("code must not be empty"));
     }
-    let _ = input.timeout_ms;
     let runtime = resolve_repl_runtime(&input.language)?;
     let started = Instant::now();
-    let output = Command::new(runtime.program)
-        .args(runtime.args)
-        .arg(&input.code)
-        .output()
+    let mut command = Command::new(runtime.program);
+    command.args(runtime.args).arg(&input.code);
+    let output = run_command_with_timeout(command, input.timeout_ms)
         .map_err(|error| error.to_string())?;
+    if output.timed_out {
+        return Err(format!(
+            "REPL execution exceeded timeout of {} ms",
+            input.timeout_ms.unwrap_or_default()
+        ));
+    }
 
     Ok(ReplOutput {
         language: input.language,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(1),
+        exit_code: output.exit_code.unwrap_or(1),
         duration_ms: started.elapsed().as_millis(),
     })
 }
@@ -3218,14 +3268,6 @@ fn set_nested_value(root: &mut serde_json::Map<String, Value>, path: &[&str], ne
 }
 
 fn iso8601_timestamp() -> String {
-    if let Ok(output) = Command::new("date")
-        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()
-    {
-        if output.status.success() {
-            return String::from_utf8_lossy(&output.stdout).trim().to_string();
-        }
-    }
     iso8601_now()
 }
 
@@ -3255,14 +3297,157 @@ fn detect_powershell_shell() -> std::io::Result<&'static str> {
 }
 
 fn command_exists(command: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-lc")
-        .arg(format!("command -v {command} >/dev/null 2>&1"))
-        .status()
-        .is_ok_and(|status| status.success())
+    if command.is_empty() {
+        return false;
+    }
+    let direct = Path::new(command);
+    if direct.components().count() > 1 {
+        return is_executable_file(direct);
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let pathext: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| String::from(".COM;.EXE;.BAT;.CMD"))
+        .split(';')
+        .filter(|ext| !ext.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    for dir in std::env::split_paths(&paths) {
+        if is_executable_file(&dir.join(command)) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in &pathext {
+                if is_executable_file(&dir.join(format!("{command}{ext}"))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
-#[allow(clippy::too_many_lines)]
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+struct BoundedCommandOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: Option<i32>,
+    timed_out: bool,
+}
+
+fn drain_pipe_bounded(mut pipe: impl std::io::Read, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    while let Ok(count) = pipe.read(&mut buf) {
+        if count == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&buf[..count.min(remaining)]);
+        }
+        if count > remaining {
+            truncated = true;
+        }
+    }
+    if truncated {
+        out.extend_from_slice(b"\n... [output truncated at 16 MiB] ...");
+    }
+    out
+}
+
+fn spawn_pipe_reader(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(pipe) = pipe {
+        std::thread::spawn(move || {
+            let _ = tx.send(drain_pipe_bounded(pipe, MAX_TOOL_PIPE_BYTES));
+        });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
+    rx
+}
+
+fn run_command_with_timeout(
+    mut command: Command,
+    timeout_ms: Option<u64>,
+) -> std::io::Result<BoundedCommandOutput> {
+    runtime::hide_console_window(&mut command);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
+
+    let mut timed_out = false;
+    let status = if let Some(timeout_ms) = timeout_ms {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+        }
+    } else {
+        child.wait()?
+    };
+
+    let (stdout, stderr) = if timed_out {
+        (
+            stdout_rx
+                .recv_timeout(Duration::from_millis(250))
+                .unwrap_or_default(),
+            stderr_rx
+                .recv_timeout(Duration::from_millis(250))
+                .unwrap_or_default(),
+        )
+    } else {
+        (
+            stdout_rx.recv().unwrap_or_default(),
+            stderr_rx.recv().unwrap_or_default(),
+        )
+    };
+
+    Ok(BoundedCommandOutput {
+        stdout,
+        stderr,
+        exit_code: status.code(),
+        timed_out,
+    })
+}
+
 fn execute_shell_command(
     shell: &str,
     command: &str,
@@ -3270,7 +3455,9 @@ fn execute_shell_command(
     run_in_background: Option<bool>,
 ) -> std::io::Result<runtime::BashCommandOutput> {
     if run_in_background.unwrap_or(false) {
-        let child = std::process::Command::new(shell)
+        let mut bg = std::process::Command::new(shell);
+        runtime::hide_console_window(&mut bg);
+        let child = bg
             .arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-Command")
@@ -3305,79 +3492,44 @@ fn execute_shell_command(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(command);
-    process
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    if let Some(timeout_ms) = timeout {
-        let mut child = process.spawn()?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let output = child.wait_with_output()?;
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    exit_code: status.code(),
-                    raw_output_path: None,
-                    interrupted: false,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: status
-                        .code()
-                        .filter(|code| *code != 0)
-                        .map(|code| format!("exit_code:{code}")),
-                    no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                let _ = child.kill();
-                let output = child.wait_with_output()?;
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                let stderr = if stderr.trim().is_empty() {
-                    format!("Command exceeded timeout of {timeout_ms} ms")
-                } else {
-                    format!(
-                        "{}
-Command exceeded timeout of {timeout_ms} ms",
-                        stderr.trim_end()
-                    )
-                };
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr,
-                    exit_code: output.status.code(),
-                    raw_output_path: None,
-                    interrupted: true,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: Some(String::from("timeout")),
-                    no_output_expected: Some(false),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    let output = run_command_with_timeout(process, timeout)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.timed_out {
+        let timeout_ms = timeout.unwrap_or_default();
+        let stderr = if stderr.trim().is_empty() {
+            format!("Command exceeded timeout of {timeout_ms} ms")
+        } else {
+            format!(
+                "{}\nCommand exceeded timeout of {timeout_ms} ms",
+                stderr.trim_end()
+            )
+        };
+        return Ok(runtime::BashCommandOutput {
+            stdout,
+            stderr,
+            exit_code: output.exit_code,
+            raw_output_path: None,
+            interrupted: true,
+            is_image: None,
+            background_task_id: None,
+            backgrounded_by_user: None,
+            assistant_auto_backgrounded: None,
+            dangerously_disable_sandbox: None,
+            return_code_interpretation: Some(String::from("timeout")),
+            no_output_expected: Some(false),
+            structured_content: None,
+            persisted_output_path: None,
+            persisted_output_size: None,
+            sandbox_status: None,
+        });
     }
 
-    let output = process.output()?;
+    let no_output_expected = Some(stdout.is_empty() && stderr.is_empty());
     Ok(runtime::BashCommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code(),
+        stdout,
+        stderr,
+        exit_code: output.exit_code,
         raw_output_path: None,
         interrupted: false,
         is_image: None,
@@ -3386,11 +3538,10 @@ Command exceeded timeout of {timeout_ms} ms",
         assistant_auto_backgrounded: None,
         dangerously_disable_sandbox: None,
         return_code_interpretation: output
-            .status
-            .code()
+            .exit_code
             .filter(|code| *code != 0)
             .map(|code| format!("exit_code:{code}")),
-        no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
+        no_output_expected,
         structured_content: None,
         persisted_output_path: None,
         persisted_output_size: None,
@@ -5158,5 +5309,71 @@ printf 'pwsh:%s' "$1"
             )
             .into_bytes()
         }
+    }
+
+    #[test]
+    fn format_unix_secs_iso8601_handles_epoch_and_leap_years() {
+        assert_eq!(super::format_unix_secs_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            super::format_unix_secs_iso8601(951_827_696),
+            "2000-02-29T12:34:56Z"
+        );
+        assert_eq!(
+            super::format_unix_secs_iso8601(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            super::format_unix_secs_iso8601(1_767_225_600),
+            "2026-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn command_exists_locates_current_executable_and_rejects_missing() {
+        let current = std::env::current_exe().expect("current exe");
+        assert!(super::command_exists(&current.to_string_lossy()));
+        assert!(!super::command_exists(""));
+        assert!(!super::command_exists(
+            "definitely_nonexistent_binary_toy_test_xyz_9981"
+        ));
+    }
+
+    #[test]
+    fn run_command_with_timeout_enforces_deadline_and_drains_large_stdout() {
+        let shell = if cfg!(windows) { "powershell" } else { "sh" };
+        if !super::command_exists(shell) {
+            return;
+        }
+        let mut slow = std::process::Command::new(shell);
+        if cfg!(windows) {
+            slow.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 10",
+            ]);
+        } else {
+            slow.args(["-c", "sleep 10"]);
+        }
+        let started = std::time::Instant::now();
+        let out = super::run_command_with_timeout(slow, Some(150)).expect("slow command");
+        assert!(out.timed_out);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let mut noisy = std::process::Command::new(shell);
+        if cfg!(windows) {
+            noisy.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Write(('a' * 131072))",
+            ]);
+        } else {
+            noisy.args(["-c", "head -c 131072 /dev/zero | tr '\\0' 'a'"]);
+        }
+        let noisy_out =
+            super::run_command_with_timeout(noisy, Some(10_000)).expect("noisy command");
+        assert!(!noisy_out.timed_out);
+        assert!(noisy_out.stdout.len() >= 131_072);
     }
 }

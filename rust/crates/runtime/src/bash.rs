@@ -8,6 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // 与回传给模型的截断帽（约 24k 字符）对齐：超过此体积就落盘，
 // 保证被截断的输出总能通过 raw_output_path 回查完整内容。
 const LARGE_OUTPUT_BYTES: usize = 24 * 1024;
+// 单个管道保留在内存中的最大字节数，避免失控命令吐出海量日志把进程打 OOM；
+// 超出部分仍持续排空并写入磁盘日志，避免子进程阻塞。
+const MAX_IN_MEMORY_PIPE_BYTES: usize = 16 * 1024 * 1024;
+const PIPE_LOG_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_RETAINED_LARGE_OUTPUT_FILES: usize = 40;
 
 use tokio::io::AsyncReadExt;
 
@@ -276,33 +281,52 @@ async fn execute_bash_async_with_context(
 }
 
 async fn read_command_pipe(
-    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    pipe: impl tokio::io::AsyncRead + Unpin,
     path: std::path::PathBuf,
 ) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncWriteExt;
+    read_command_pipe_with_limit(pipe, path, MAX_IN_MEMORY_PIPE_BYTES).await
+}
+
+async fn read_command_pipe_with_limit(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    path: std::path::PathBuf,
+    max_in_memory_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    use tokio::io::{AsyncWriteExt, BufWriter};
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut output = None;
+    let mut output: Option<BufWriter<tokio::fs::File>> = None;
     let mut failed = false;
+    let mut dropped_from_memory = 0usize;
     loop {
         let count = pipe.read(&mut chunk).await?;
         if count == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..count]);
+        let remaining = max_in_memory_bytes.saturating_sub(bytes.len());
+        if remaining > 0 {
+            bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+        }
+        if count > remaining {
+            dropped_from_memory = dropped_from_memory.saturating_add(count - remaining);
+        }
         if !failed {
             let write = async {
                 if output.is_none() {
-                    tokio::fs::create_dir_all(path.parent().unwrap()).await?;
-                    output = Some(
-                        tokio::fs::OpenOptions::new()
-                            .create_new(true)
-                            .write(true)
-                            .open(&path)
-                            .await?,
-                    );
+                    if let Some(parent) = path.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    let file = tokio::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&path)
+                        .await?;
+                    output = Some(BufWriter::with_capacity(PIPE_LOG_BUFFER_BYTES, file));
                 }
-                output.as_mut().unwrap().write_all(&chunk[..count]).await
+                if let Some(writer) = output.as_mut() {
+                    writer.write_all(&chunk[..count]).await?;
+                }
+                Ok::<(), io::Error>(())
             }
             .await;
             if let Err(error) = write {
@@ -311,8 +335,15 @@ async fn read_command_pipe(
             }
         }
     }
-    if let Some(mut file) = output {
-        let _ = file.flush().await;
+    if let Some(mut writer) = output {
+        let _ = writer.flush().await;
+    }
+    if dropped_from_memory > 0 {
+        let notice = format!(
+            "\n... [truncated {dropped_from_memory} bytes in memory; full stream in {}] ...",
+            path.display()
+        );
+        bytes.extend_from_slice(notice.as_bytes());
     }
     Ok(bytes)
 }
@@ -379,6 +410,7 @@ fn persist_large_output(
     }
     let directory = cwd.join(".toy").join("tool-output");
     std::fs::create_dir_all(&directory)?;
+    crate::task_journal::prune_old_files(&directory, MAX_RETAINED_LARGE_OUTPUT_FILES);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -515,36 +547,41 @@ fn shell_invocation(command: &str) -> (String, Vec<String>) {
 
 #[cfg(windows)]
 fn find_unix_shell() -> Option<String> {
-    if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
-            let candidate = dir.join("sh.exe");
-            if candidate.is_file() {
-                return Some(candidate.display().to_string());
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Some(paths) = env::var_os("PATH") {
+                for dir in env::split_paths(&paths) {
+                    let candidate = dir.join("sh.exe");
+                    if candidate.is_file() {
+                        return Some(candidate.display().to_string());
+                    }
+                }
             }
-        }
-    }
 
-    let mut candidates = vec![
-        PathBuf::from(r"C:\Program Files\Git\bin\sh.exe"),
-        PathBuf::from(r"C:\Program Files\Git\usr\bin\sh.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Git\bin\sh.exe"),
-    ];
-    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-        let local_app_data = PathBuf::from(local_app_data);
-        candidates.push(
-            local_app_data
-                .join("Programs")
-                .join("Git")
-                .join("bin")
-                .join("sh.exe"),
-        );
-        candidates.extend(ugit_bundled_shells(&local_app_data.join("UGit")));
-    }
+            let mut candidates = vec![
+                PathBuf::from(r"C:\Program Files\Git\bin\sh.exe"),
+                PathBuf::from(r"C:\Program Files\Git\usr\bin\sh.exe"),
+                PathBuf::from(r"C:\Program Files (x86)\Git\bin\sh.exe"),
+            ];
+            if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+                let local_app_data = PathBuf::from(local_app_data);
+                candidates.push(
+                    local_app_data
+                        .join("Programs")
+                        .join("Git")
+                        .join("bin")
+                        .join("sh.exe"),
+                );
+                candidates.extend(ugit_bundled_shells(&local_app_data.join("UGit")));
+            }
 
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .map(|candidate| candidate.display().to_string())
+            candidates
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+                .map(|candidate| candidate.display().to_string())
+        })
+        .clone()
 }
 
 #[cfg(windows)]
@@ -670,5 +707,36 @@ mod tests {
         .expect("bash command should execute");
 
         assert!(!output.sandbox_status.expect("sandbox status").enabled);
+    }
+
+    #[test]
+    fn pipe_reader_caps_in_memory_bytes_and_spools_full_stream_to_disk() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dir = std::env::temp_dir().join(format!(
+            "toy-bash-pipe-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let log_path = dir.join("pipe.stdout");
+        let payload = vec![b'x'; 256];
+        let captured = runtime
+            .block_on(super::read_command_pipe_with_limit(
+                payload.as_slice(),
+                log_path.clone(),
+                64,
+            ))
+            .expect("pipe read");
+        let text = String::from_utf8(captured).expect("utf8");
+        assert!(text.starts_with(&"x".repeat(64)));
+        assert!(text.contains("truncated 192 bytes in memory"));
+        let on_disk = std::fs::read(&log_path).expect("full disk spool");
+        assert_eq!(on_disk.len(), 256);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

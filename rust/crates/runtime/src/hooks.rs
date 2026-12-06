@@ -233,6 +233,7 @@ fn shell_command(command: &str) -> CommandWithStdin {
     #[cfg(windows)]
     let command_builder = {
         let mut command_builder = Command::new("cmd");
+        crate::hide_console_window(&mut command_builder);
         command_builder.arg("/C").arg(command);
         CommandWithStdin::new(command_builder)
     };
