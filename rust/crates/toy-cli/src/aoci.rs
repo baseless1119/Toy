@@ -232,7 +232,7 @@ impl Release {
         let assets = value
             .get("assets")
             .and_then(Value::as_array)
-            .map(|items| {
+            .map_or_default(|items| {
                 items
                     .iter()
                     .filter_map(|asset| {
@@ -241,8 +241,7 @@ impl Release {
                         Some((name, url))
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         Ok(Self {
             tag,
             version,
@@ -403,13 +402,12 @@ fn read_mcp_registration(path: &Path) -> Option<(String, Vec<String>)> {
     let args = server
         .get("args")
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .filter_map(|item| item.as_str().map(str::to_string))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     Some((command, args))
 }
 
