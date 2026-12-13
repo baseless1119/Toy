@@ -4,18 +4,19 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+pub mod api_bridge;
+
 use api::{
-    read_base_url, AnthropicClient, ContentBlockDelta, InputContentBlock, InputMessage,
-    MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent,
-    SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    read_base_url, AnthropicClient, ContentBlockDelta, MessageRequest,
+    StreamEvent as ApiStreamEvent, SystemPrompt, ToolChoice, ToolDefinition,
 };
 use reqwest::blocking::Client;
 use runtime::{
     edit_file, edit_file_in, execute_bash, execute_bash_with_context, glob_search, glob_search_in,
     grep_search, grep_search_in, load_system_prompt_with_extra_sections, read_file, read_file_in,
     write_file, write_file_in, ApiClient, ApiRequest, AssistantEvent, BashCommandInput,
-    ContentBlock, ConversationMessage, ConversationRuntime, GrepSearchInput, MessageRole,
-    PermissionMode, PermissionPolicy, RuntimeError, Session, TokenUsage, ToolError, ToolExecutor,
+    ContentBlock, ConversationRuntime, GrepSearchInput, PermissionMode, PermissionPolicy,
+    RuntimeError, Session, ToolError, ToolExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -788,10 +789,23 @@ pub fn api_tool_definitions(allowed: Option<&[String]>) -> Vec<ToolDefinition> {
 /// Executes tools that do not rely on process-wide `std::env::current_dir()`
 /// directly against an explicit `cwd`, avoiding `PROJECT_EXECUTION` locking
 /// and `set_current_dir` mutations. Returns `None` for legacy cwd-dependent tools.
+#[must_use]
 pub fn execute_tool_in_cwd(
     cwd: &Path,
     name: &str,
     input: &Value,
+) -> Option<Result<String, String>> {
+    execute_tool_in_cwd_with_context(cwd, name, input, None)
+}
+
+/// Context-aware variant of [`execute_tool_in_cwd`] so long-running tools
+/// such as `Sleep` respond immediately to run cancellation or timeouts.
+#[must_use]
+pub fn execute_tool_in_cwd_with_context(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+    context: Option<&runtime::RunContext>,
 ) -> Option<Result<String, String>> {
     match name {
         "read_file" => Some(from_value::<ReadFileInput>(input).and_then(|input| {
@@ -831,7 +845,10 @@ pub fn execute_tool_in_cwd(
             "SubmitPlan 只在 toy GUI 中可用：需要用户在界面批准执行计划".into(),
         )),
         "ToolSearch" => Some(from_value::<ToolSearchInput>(input).and_then(run_tool_search)),
-        "Sleep" => Some(from_value::<SleepInput>(input).and_then(run_sleep)),
+        "Sleep" => Some(
+            from_value::<SleepInput>(input)
+                .and_then(|input| to_pretty_json(execute_sleep(input, context)?)),
+        ),
         "SendUserMessage" | "Brief" => Some(from_value::<BriefInput>(input).and_then(run_brief)),
         "StructuredOutput" => {
             Some(from_value::<StructuredOutputInput>(input).and_then(run_structured_output))
@@ -960,7 +977,7 @@ fn run_notebook_edit(input: NotebookEditInput) -> Result<String, String> {
 }
 
 fn run_sleep(input: SleepInput) -> Result<String, String> {
-    to_pretty_json(execute_sleep(input))
+    to_pretty_json(execute_sleep(input, None)?)
 }
 
 fn run_brief(input: BriefInput) -> Result<String, String> {
@@ -2355,7 +2372,7 @@ impl ApiClient for AnthropicRuntimeClient {
         let message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
-            messages: convert_messages(&request.messages),
+            messages: api_bridge::convert_messages(&request.messages),
             system: SystemPrompt::from_sections(&request.system_prompt),
             tools: (!tools.is_empty()).then_some(tools),
             tool_choice: (!self.allowed_tools.is_empty()).then_some(ToolChoice::Auto),
@@ -2372,6 +2389,7 @@ impl ApiClient for AnthropicRuntimeClient {
             let mut events = Vec::new();
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
+            let mut usage_acc = api_bridge::StreamUsageAccumulator::default();
 
             while let Some(event) = stream
                 .next_event()
@@ -2380,12 +2398,18 @@ impl ApiClient for AnthropicRuntimeClient {
             {
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
+                        usage_acc.record_start(&start.message.usage);
                         for block in start.message.content {
-                            push_output_block(block, &mut events, &mut pending_tool, true);
+                            api_bridge::push_output_block(
+                                block,
+                                &mut events,
+                                &mut pending_tool,
+                                true,
+                            );
                         }
                     }
                     ApiStreamEvent::ContentBlockStart(start) => {
-                        push_output_block(
+                        api_bridge::push_output_block(
                             start.content_block,
                             &mut events,
                             &mut pending_tool,
@@ -2412,14 +2436,12 @@ impl ApiClient for AnthropicRuntimeClient {
                         }
                     }
                     ApiStreamEvent::MessageDelta(delta) => {
-                        events.push(AssistantEvent::Usage(TokenUsage {
-                            input_tokens: delta.usage.input_tokens,
-                            output_tokens: delta.usage.output_tokens,
-                            cache_creation_input_tokens: 0,
-                            cache_read_input_tokens: 0,
-                        }));
+                        events.push(AssistantEvent::Usage(usage_acc.record_delta(&delta.usage)));
                     }
                     ApiStreamEvent::MessageStop(_) => {
+                        if let Some(usage) = usage_acc.finish() {
+                            events.push(AssistantEvent::Usage(usage));
+                        }
                         saw_stop = true;
                         events.push(AssistantEvent::MessageStop);
                     }
@@ -2432,6 +2454,9 @@ impl ApiClient for AnthropicRuntimeClient {
                         || matches!(event, AssistantEvent::ToolUse { .. })
                 })
             {
+                if let Some(usage) = usage_acc.finish() {
+                    events.push(AssistantEvent::Usage(usage));
+                }
                 events.push(AssistantEvent::MessageStop);
             }
 
@@ -2453,7 +2478,7 @@ impl ApiClient for AnthropicRuntimeClient {
                 )
                 .await
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
-            Ok(response_to_events(response))
+            Ok(api_bridge::response_to_events(response))
         })
     }
 }
@@ -2567,7 +2592,9 @@ impl ToolExecutor for SubagentToolExecutor {
                 .map_err(|error| ToolError::new(error.to_string()))?;
             return to_pretty_json(output).map_err(ToolError::new);
         }
-        if let Some(result) = execute_tool_in_cwd(context.cwd(), tool_name, &value) {
+        if let Some(result) =
+            execute_tool_in_cwd_with_context(context.cwd(), tool_name, &value, Some(context))
+        {
             return result.map_err(ToolError::new);
         }
         let _guard = cancellable_project_lock(|| context.is_cancelled())?;
@@ -2603,95 +2630,6 @@ fn tool_specs_for_allowed_tools(allowed_tools: Option<&BTreeSet<String>>) -> Vec
         .into_iter()
         .filter(|spec| allowed_tools.is_none_or(|allowed| allowed.contains(spec.name)))
         .collect()
-}
-
-fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
-    messages
-        .iter()
-        .filter_map(|message| {
-            let role = match message.role {
-                MessageRole::System | MessageRole::User | MessageRole::Tool => "user",
-                MessageRole::Assistant => "assistant",
-            };
-            let content = message
-                .blocks
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { text } => InputContentBlock::Text { text: text.clone() },
-                    ContentBlock::ToolUse { id, name, input } => InputContentBlock::ToolUse {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: serde_json::from_str(input)
-                            .unwrap_or_else(|_| serde_json::json!({ "raw": input })),
-                    },
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        output,
-                        is_error,
-                        ..
-                    } => InputContentBlock::ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content: vec![ToolResultContentBlock::Text {
-                            text: output.clone(),
-                        }],
-                        is_error: *is_error,
-                    },
-                })
-                .collect::<Vec<_>>();
-            (!content.is_empty()).then(|| InputMessage {
-                role: role.to_string(),
-                content,
-            })
-        })
-        .collect()
-}
-
-fn push_output_block(
-    block: OutputContentBlock,
-    events: &mut Vec<AssistantEvent>,
-    pending_tool: &mut Option<(String, String, String)>,
-    streaming_tool_input: bool,
-) {
-    match block {
-        OutputContentBlock::Text { text } => {
-            if !text.is_empty() {
-                events.push(AssistantEvent::TextDelta(text));
-            }
-        }
-        OutputContentBlock::ToolUse { id, name, input } => {
-            let initial_input = if streaming_tool_input
-                && input.is_object()
-                && input.as_object().is_some_and(serde_json::Map::is_empty)
-            {
-                String::new()
-            } else {
-                input.to_string()
-            };
-            *pending_tool = Some((id, name, initial_input));
-        }
-        OutputContentBlock::Thinking { .. } => {}
-    }
-}
-
-fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
-    let mut events = Vec::new();
-    let mut pending_tool = None;
-
-    for block in response.content {
-        push_output_block(block, &mut events, &mut pending_tool, false);
-        if let Some((id, name, input)) = pending_tool.take() {
-            events.push(AssistantEvent::ToolUse { id, name, input });
-        }
-    }
-
-    events.push(AssistantEvent::Usage(TokenUsage {
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        cache_creation_input_tokens: response.usage.cache_creation_input_tokens,
-        cache_read_input_tokens: response.usage.cache_read_input_tokens,
-    }));
-    events.push(AssistantEvent::MessageStop);
-    events
 }
 
 fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
@@ -3095,12 +3033,36 @@ fn cell_kind(cell: &serde_json::Value) -> Option<NotebookCellType> {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn execute_sleep(input: SleepInput) -> SleepOutput {
-    std::thread::sleep(Duration::from_millis(input.duration_ms));
-    SleepOutput {
+fn execute_sleep(
+    input: SleepInput,
+    context: Option<&runtime::RunContext>,
+) -> Result<SleepOutput, String> {
+    const SLICE: Duration = Duration::from_millis(50);
+    let total = Duration::from_millis(input.duration_ms);
+    if let Some(context) = context {
+        let deadline = std::time::Instant::now() + total;
+        loop {
+            if context.is_cancelled() {
+                let message = if context.is_timed_out() {
+                    "Sleep timed out"
+                } else {
+                    "Sleep cancelled"
+                };
+                return Err(message.to_string());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep((deadline - now).min(SLICE));
+        }
+    } else {
+        std::thread::sleep(total);
+    }
+    Ok(SleepOutput {
         duration_ms: input.duration_ms,
         message: format!("Slept for {}ms", input.duration_ms),
-    }
+    })
 }
 
 fn execute_brief(input: BriefInput) -> Result<BriefOutput, String> {
@@ -5619,5 +5581,32 @@ printf 'pwsh:%s' "$1"
         assert!(!text.contains("color: red"));
         assert!(!text.contains("secret"));
         assert!(!text.contains("hidden"));
+    }
+
+    #[test]
+    fn sleep_tool_aborts_early_when_cancelled() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let context = runtime::RunContext::new("s1", "r1", std::path::PathBuf::from("."))
+            .with_cancellation(std::sync::Arc::clone(&cancel));
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let result = super::execute_tool_in_cwd_with_context(
+            std::path::Path::new("."),
+            "Sleep",
+            &json!({"duration_ms": 10_000}),
+            Some(&context),
+        )
+        .expect("Sleep handled");
+        trigger.join().expect("trigger");
+        let elapsed = started.elapsed();
+        let err = result.expect_err("cancelled sleep should fail");
+        assert!(err.contains("cancelled"));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sleep took too long after cancel: {elapsed:?}"
+        );
     }
 }

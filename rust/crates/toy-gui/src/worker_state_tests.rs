@@ -202,7 +202,7 @@ fn permission_wait_is_cancelled_even_while_ui_keeps_reply_channel_open() {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut prompter = GuiPermissionPrompter {
-        tx,
+        tx: super::EventSink::new(tx, None),
         granted_tools: HashSet::new(),
         control: TurnControl::new(cancel.clone()),
     };

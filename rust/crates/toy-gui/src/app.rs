@@ -118,6 +118,7 @@ pub struct ToyApp {
     pub(crate) error: Option<String>,
     pub(crate) font_warning: Option<String>,
     pub(crate) font_path: Option<String>,
+    egui_ctx: Option<eframe::egui::Context>,
 
     shot_path: Option<PathBuf>,
     shot_frames: u32,
@@ -408,6 +409,7 @@ impl ToyApp {
             error: None,
             font_warning: None,
             font_path: None,
+            egui_ctx: None,
             shot_path: None,
             shot_frames: 0,
             shot_requested: false,
@@ -417,6 +419,7 @@ impl ToyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (loaded_settings, load_warning) = Settings::load_with_report();
         let mut app = Self::empty(loaded_settings);
+        app.egui_ctx = Some(cc.egui_ctx.clone());
         if let Some(warning) = load_warning {
             app.error = Some(warning);
         }
@@ -957,18 +960,19 @@ impl ToyApp {
             },
         );
         self.sync_running();
-        worker::spawn_turn(
-            TurnRequest {
-                project_root: root,
-                session_id,
-                tree,
-                settings,
-                permission_mode: self.permission_mode,
-                user_input: text,
-            },
-            tx,
-            control,
-        );
+        let request = TurnRequest {
+            project_root: root,
+            session_id,
+            tree,
+            settings,
+            permission_mode: self.permission_mode,
+            user_input: text,
+        };
+        if let Some(ctx) = self.egui_ctx.clone() {
+            worker::spawn_turn_notifying(request, tx, control, ctx);
+        } else {
+            worker::spawn_turn(request, tx, control);
+        }
     }
 
     /// 当前会话是否就是后台正在生成的那一个。
@@ -1256,7 +1260,7 @@ impl ToyApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn poll_worker(&mut self, ctx: &egui::Context) {
+    fn poll_worker(&mut self, _ctx: &egui::Context) {
         let ids = self.turns.keys().cloned().collect::<Vec<_>>();
         let mut finished = Vec::new();
         for id in ids {
@@ -1473,9 +1477,6 @@ impl ToyApp {
         for (id, tree, error, save_error) in finished {
             self.learn_context_limit(&id, error.as_deref());
             self.finish_turn(&id, tree, error, save_error);
-        }
-        if !self.turns.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 
@@ -1983,6 +1984,23 @@ impl ToyApp {
             + self.last_usage.cache_read_input_tokens
     }
 
+    /// 上一轮请求的上下文规模，含缓存命中的部分；若接口未返回输入 token 且会话已有消息，则退回本地估算。
+    pub(crate) fn effective_context_tokens(&self) -> (u32, bool) {
+        let reported = self.context_tokens();
+        if reported > 0 {
+            return (reported, false);
+        }
+        let Some(session) = self.session.as_ref() else {
+            return (0, false);
+        };
+        if session.messages.is_empty() {
+            return (0, false);
+        }
+        let estimated =
+            u32::try_from(runtime::estimate_session_tokens(session)).unwrap_or(u32::MAX);
+        (estimated, estimated > 0)
+    }
+
     pub(crate) fn context_capacity(&self) -> crate::context_capacity::Capacity {
         self.context_discovery.capacity(&self.selected_settings())
     }
@@ -2000,11 +2018,11 @@ impl ToyApp {
 
     pub(crate) fn context_usage_summary(&self) -> (crate::context_capacity::Capacity, Option<f32>) {
         let capacity = self.context_capacity();
+        let (used, _) = self.effective_context_tokens();
         #[allow(clippy::cast_precision_loss)]
-        let percent = capacity.tokens.map(|window| {
-            let used = self.context_tokens() as f32;
-            (used / window as f32 * 100.0).clamp(0.0, 100.0)
-        });
+        let percent = capacity
+            .tokens
+            .map(|window| (used as f32 / window as f32 * 100.0).clamp(0.0, 100.0));
         (capacity, percent)
     }
 

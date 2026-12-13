@@ -138,3 +138,79 @@ fn gui_provider_streams_through_runtime_before_completion_without_duplicate_text
 fn cancelled_gui_provider_keeps_preview_out_of_canonical_tree() {
     roundtrip(true);
 }
+
+#[test]
+fn gui_provider_preserves_message_start_input_tokens_across_message_delta() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&listener);
+        let mut reader = BufReader::new(&stream);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("header line");
+            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = rest.trim().parse().unwrap_or(0);
+            }
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).expect("body");
+        }
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_usage\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fixture-model\",\"content\":[],\"usage\":{\"input_tokens\":12500,\"cache_creation_input_tokens\":400,\"cache_read_input_tokens\":7100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":0,\"output_tokens\":42}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            sse.len()
+        );
+        stream.write_all(head.as_bytes()).expect("headers");
+        stream.write_all(sse.as_bytes()).expect("sse");
+        stream.flush().expect("flush");
+    });
+
+    let settings = Settings {
+        token: "fixture-token-not-a-credential".into(),
+        base_url: url,
+        model: "fixture-model".into(),
+        protocol: api::ApiProtocol::Anthropic,
+        ..Settings::default()
+    };
+    let (ui_tx, _ui_rx) = mpsc::channel();
+    let client =
+        GuiApiClient::new(&settings, ui_tx, Arc::new(AtomicBool::new(false))).expect("client");
+    let mut runtime = runtime::ConversationRuntime::new(
+        Session::new(),
+        client,
+        runtime::StaticToolExecutor::new(),
+        runtime::PermissionPolicy::new(runtime::PermissionMode::ReadOnly),
+        vec![],
+    );
+    let context = runtime::RunContext::new("gui", "usage-test", std::env::temp_dir());
+    runtime
+        .run_turn_in_batch("hello", None, &context, &mut |_| {})
+        .expect("turn should succeed");
+
+    let usage = runtime.session().messages[1]
+        .usage
+        .expect("assistant message usage");
+    assert_eq!(usage.input_tokens, 12_500);
+    assert_eq!(usage.cache_creation_input_tokens, 400);
+    assert_eq!(usage.cache_read_input_tokens, 7_100);
+    assert_eq!(usage.output_tokens, 42);
+    assert_eq!(usage.context_tokens(), 20_042);
+    server.join().expect("server");
+}

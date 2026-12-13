@@ -552,9 +552,11 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                     .on_hover_text(hint);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (capacity, percent) = app.context_usage_summary();
+                        let (display_tokens, estimated) = app.effective_context_tokens();
+                        let prefix = if estimated { "约 " } else { "" };
                         let usage = percent.map_or_else(
-                            || format!("上下文 {}", format_tokens(app.context_tokens())),
-                            |p| format!("上下文 {p:.0}%"),
+                            || format!("上下文 {prefix}{}", format_tokens(display_tokens)),
+                            |p| format!("上下文 {prefix}{p:.0}%"),
                         );
                         let tone = match percent {
                             Some(p) if p >= 90.0 => t.danger,

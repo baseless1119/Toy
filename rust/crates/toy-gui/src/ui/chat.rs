@@ -16,6 +16,46 @@ use crate::ui::{centered, CHAT_MAX_WIDTH};
 use crate::worker::PlanStepStatus;
 
 const MAX_CHAT_PARSE_CACHE_ENTRIES: usize = 256;
+const MAX_MESSAGE_HEIGHT_CACHE_ENTRIES: usize = 2048;
+const CHAT_VIEWPORT_BUFFER_PX: f32 = 600.0;
+
+thread_local! {
+    static MESSAGE_HEIGHT_CACHE: std::cell::RefCell<HashMap<u64, f32>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn message_height_key(
+    session_hash: u64,
+    message: &DisplayMessage,
+    width_bucket: u32,
+    last_assistant: bool,
+    show_header: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    session_hash.hash(&mut hasher);
+    message.source_index.hash(&mut hasher);
+    std::mem::discriminant(&message.role).hash(&mut hasher);
+    message.text.len().hash(&mut hasher);
+    message
+        .thinking
+        .as_ref()
+        .map_or(0usize, String::len)
+        .hash(&mut hasher);
+    message.tools.len().hash(&mut hasher);
+    for tool in &message.tools {
+        tool.name.len().hash(&mut hasher);
+        tool.input.len().hash(&mut hasher);
+        tool.output
+            .as_ref()
+            .map_or(0usize, |(out, err)| out.len() ^ usize::from(*err))
+            .hash(&mut hasher);
+    }
+    message.reply_time.is_some().hash(&mut hasher);
+    width_bucket.hash(&mut hasher);
+    last_assistant.hash(&mut hasher);
+    show_header.hash(&mut hasher);
+    hasher.finish()
+}
 
 #[derive(Clone)]
 enum CachedMemoryBody {
@@ -511,8 +551,9 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                 .id_salt("messages")
                 .stick_to_bottom(stick)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_viewport(ui, |ui, viewport| {
                     centered(ui, CHAT_MAX_WIDTH, |ui| {
+                        let content_top = ui.cursor().top();
                         ui.add_space(8.0);
                         let mut action = None;
                         let archived = app.session.as_ref().is_some_and(|s| !s.archived.is_empty());
@@ -528,6 +569,13 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                                     }
                                 });
                         }
+                        let mut session_hasher = DefaultHasher::new();
+                        app.project_root.hash(&mut session_hasher);
+                        app.current_id.hash(&mut session_hasher);
+                        let session_hash = session_hasher.finish();
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let width_bucket = (ui.available_width().max(0.0) / 8.0).round() as u32;
+                        let spacing_y = ui.spacing().item_spacing.y;
                         let last_index = app.display_messages.len().saturating_sub(1);
                         let mut previous_assistant = false;
                         for (index, message) in app.display_messages.iter().enumerate() {
@@ -539,16 +587,46 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                             // 同一轮里连续的 AI 输出只保留第一个头像标题，其余紧跟着排列。
                             let show_header =
                                 !(previous_assistant && message.role == MessageRole::Assistant);
-                            ui.push_id(("message", message.source_index), |ui| {
-                                render_message(
-                                    ui,
-                                    message,
-                                    &t,
-                                    &mut action,
-                                    last_assistant,
-                                    show_header,
-                                );
+                            let height_key = message_height_key(
+                                session_hash,
+                                message,
+                                width_bucket,
+                                last_assistant,
+                                show_header,
+                            );
+                            let cached_height = MESSAGE_HEIGHT_CACHE
+                                .with(|cache| cache.borrow().get(&height_key).copied());
+                            let item_top = ui.cursor().top() - content_top;
+                            let skip_render = cached_height.is_some_and(|height| {
+                                item_top + height < viewport.min.y - CHAT_VIEWPORT_BUFFER_PX
+                                    || item_top > viewport.max.y + CHAT_VIEWPORT_BUFFER_PX
                             });
+                            if let (true, Some(height)) = (skip_render, cached_height) {
+                                ui.allocate_space(Vec2::new(
+                                    ui.available_width(),
+                                    (height - spacing_y).max(0.0),
+                                ));
+                            } else {
+                                let start_y = ui.cursor().top();
+                                ui.push_id(("message", message.source_index), |ui| {
+                                    render_message(
+                                        ui,
+                                        message,
+                                        &t,
+                                        &mut action,
+                                        last_assistant,
+                                        show_header,
+                                    );
+                                });
+                                let actual_height = (ui.cursor().top() - start_y).max(0.0);
+                                MESSAGE_HEIGHT_CACHE.with(|cache| {
+                                    let mut cache = cache.borrow_mut();
+                                    if cache.len() >= MAX_MESSAGE_HEIGHT_CACHE_ENTRIES {
+                                        cache.clear();
+                                    }
+                                    cache.insert(height_key, actual_height);
+                                });
+                            }
                             previous_assistant = message.role == MessageRole::Assistant;
                         }
                         if app.running {

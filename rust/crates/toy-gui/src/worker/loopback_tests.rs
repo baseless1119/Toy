@@ -187,7 +187,7 @@ fn skill_index_case(trusted: bool) {
         let mut conversation =
             prepare_conversation_with_skills(&req, &tx, &control.token().unwrap(), skills).unwrap();
         let mut prompter = GuiPermissionPrompter {
-            tx: tx.clone(),
+            tx: super::EventSink::new(tx.clone(), None),
             granted_tools: HashSet::new(),
             control: control.clone(),
         };

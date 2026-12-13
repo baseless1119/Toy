@@ -9,16 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use api::{
-    AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock, InputMessage,
-    MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent,
-    SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, MessageRequest,
+    StreamEvent as ApiStreamEvent, SystemPrompt, ToolChoice, ToolDefinition,
 };
 use runtime::{
     load_system_prompt_with_user_instructions, ApiClient, ApiRequest, AssistantEvent, ConfigLoader,
-    ContentBlock, ConversationMessage, ConversationRuntime, MessageRole, PermissionMode,
-    PermissionPolicy, RunContext, RuntimeError, Session, SessionTree, TokenUsage, ToolError,
-    ToolExecutor,
+    ConversationRuntime, PermissionMode, PermissionPolicy, RunContext, RuntimeError, Session,
+    SessionTree, ToolError, ToolExecutor,
 };
+#[cfg(test)]
+use runtime::{ConversationMessage, MessageRole};
 
 use crate::config::{GuiSettings, TokenKind, ToolTier};
 
@@ -198,10 +198,15 @@ impl ToolExecutor for BridgeToolExecutor {
                             let res = serde_json::from_str::<serde_json::Value>(input)
                                 .map_err(|error| format!("invalid tool input JSON: {error}"))
                                 .and_then(|value| {
-                                    tools::execute_tool_in_cwd(cwd, tool_name, &value)
-                                        .unwrap_or_else(|| {
-                                            Err(format!("unsupported read-only tool: {tool_name}"))
-                                        })
+                                    tools::execute_tool_in_cwd_with_context(
+                                        cwd,
+                                        tool_name,
+                                        &value,
+                                        Some(context),
+                                    )
+                                    .unwrap_or_else(|| {
+                                        Err(format!("unsupported read-only tool: {tool_name}"))
+                                    })
                                 });
                             let mut structured = match res {
                                 Ok(output) => {
@@ -396,60 +401,6 @@ impl BridgeApiClient {
             cached_tools,
         })
     }
-
-    fn handle_block(
-        block: OutputContentBlock,
-        events: &mut Vec<AssistantEvent>,
-        pending_tool: &mut Option<(String, String, String)>,
-    ) {
-        match block {
-            OutputContentBlock::Text { text } => {
-                if !text.is_empty() {
-                    events.push(AssistantEvent::TextDelta(text));
-                }
-            }
-            OutputContentBlock::ToolUse { id, name, input } => {
-                let initial_input = if input.is_object()
-                    && input.as_object().is_some_and(serde_json::Map::is_empty)
-                {
-                    String::new()
-                } else {
-                    input.to_string()
-                };
-                *pending_tool = Some((id, name, initial_input));
-            }
-            OutputContentBlock::Thinking { .. } => {}
-        }
-    }
-
-    fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
-        let mut events = Vec::new();
-        for block in response.content {
-            match block {
-                OutputContentBlock::Text { text } => {
-                    if !text.is_empty() {
-                        events.push(AssistantEvent::TextDelta(text));
-                    }
-                }
-                OutputContentBlock::ToolUse { id, name, input } => {
-                    events.push(AssistantEvent::ToolUse {
-                        id,
-                        name,
-                        input: input.to_string(),
-                    });
-                }
-                OutputContentBlock::Thinking { .. } => {}
-            }
-        }
-        events.push(AssistantEvent::Usage(TokenUsage {
-            input_tokens: response.usage.input_tokens,
-            output_tokens: response.usage.output_tokens,
-            cache_creation_input_tokens: response.usage.cache_creation_input_tokens,
-            cache_read_input_tokens: response.usage.cache_read_input_tokens,
-        }));
-        events.push(AssistantEvent::MessageStop);
-        events
-    }
 }
 
 impl BridgeApiClient {
@@ -468,7 +419,7 @@ impl BridgeApiClient {
         let mut message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
-            messages: convert_messages(&request.messages),
+            messages: tools::api_bridge::convert_messages(&request.messages),
             system: SystemPrompt::from_sections(&request.system_prompt),
             tool_choice: (!definitions.is_empty()).then_some(ToolChoice::Auto),
             tools: (!definitions.is_empty()).then_some(definitions),
@@ -488,6 +439,7 @@ impl BridgeApiClient {
             let mut events = Vec::new();
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
+            let mut usage_acc = tools::api_bridge::StreamUsageAccumulator::default();
 
             loop {
                 let event = stream
@@ -499,12 +451,23 @@ impl BridgeApiClient {
                 };
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
+                        usage_acc.record_start(&start.message.usage);
                         for block in start.message.content {
-                            Self::handle_block(block, &mut events, &mut pending_tool);
+                            tools::api_bridge::push_output_block(
+                                block,
+                                &mut events,
+                                &mut pending_tool,
+                                true,
+                            );
                         }
                     }
                     ApiStreamEvent::ContentBlockStart(start) => {
-                        Self::handle_block(start.content_block, &mut events, &mut pending_tool);
+                        tools::api_bridge::push_output_block(
+                            start.content_block,
+                            &mut events,
+                            &mut pending_tool,
+                            true,
+                        );
                     }
                     ApiStreamEvent::ContentBlockDelta(delta) => match delta.delta {
                         ContentBlockDelta::TextDelta { text } => {
@@ -526,14 +489,12 @@ impl BridgeApiClient {
                         }
                     }
                     ApiStreamEvent::MessageDelta(delta) => {
-                        events.push(AssistantEvent::Usage(TokenUsage {
-                            input_tokens: delta.usage.input_tokens,
-                            output_tokens: delta.usage.output_tokens,
-                            cache_creation_input_tokens: delta.usage.cache_creation_input_tokens,
-                            cache_read_input_tokens: delta.usage.cache_read_input_tokens,
-                        }));
+                        events.push(AssistantEvent::Usage(usage_acc.record_delta(&delta.usage)));
                     }
                     ApiStreamEvent::MessageStop(_) => {
+                        if let Some(usage) = usage_acc.finish() {
+                            events.push(AssistantEvent::Usage(usage));
+                        }
                         saw_stop = true;
                         events.push(AssistantEvent::MessageStop);
                     }
@@ -546,6 +507,9 @@ impl BridgeApiClient {
                         || matches!(event, AssistantEvent::ToolUse { .. })
                 })
             {
+                if let Some(usage) = usage_acc.finish() {
+                    events.push(AssistantEvent::Usage(usage));
+                }
                 events.push(AssistantEvent::MessageStop);
             }
 
@@ -566,7 +530,7 @@ impl BridgeApiClient {
                 None => self.client.send_message(&message_request).await,
             }
             .map_err(|error| RuntimeError::new(error.to_string()))?;
-            Ok(Self::response_to_events(response))
+            Ok(tools::api_bridge::response_to_events(response))
         })
     }
 }
@@ -624,47 +588,6 @@ fn tool_definitions(allowed: Option<&Vec<String>>) -> Vec<ToolDefinition> {
         last.cache_control = Some(CacheControl::ephemeral());
     }
     definitions
-}
-
-fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
-    messages
-        .iter()
-        .filter_map(|message| {
-            let role = match message.role {
-                MessageRole::System | MessageRole::User | MessageRole::Tool => "user",
-                MessageRole::Assistant => "assistant",
-            };
-            let content = message
-                .blocks
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { text } => InputContentBlock::Text { text: text.clone() },
-                    ContentBlock::ToolUse { id, name, input } => InputContentBlock::ToolUse {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: serde_json::from_str(input)
-                            .unwrap_or_else(|_| serde_json::json!({ "raw": input })),
-                    },
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        output,
-                        is_error,
-                        ..
-                    } => InputContentBlock::ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content: vec![ToolResultContentBlock::Text {
-                            text: output.clone(),
-                        }],
-                        is_error: *is_error,
-                    },
-                })
-                .collect::<Vec<_>>();
-            (!content.is_empty()).then(|| InputMessage {
-                role: role.to_string(),
-                content,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

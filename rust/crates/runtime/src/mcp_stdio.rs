@@ -368,72 +368,62 @@ impl McpServerManager {
 
     pub async fn discover_tools(&mut self) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
         let server_names = self.servers.keys().cloned().collect::<Vec<_>>();
-        let mut discovered_tools = Vec::new();
+        if server_names.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        for server_name in server_names {
-            self.ensure_server_ready(&server_name).await?;
-            self.clear_routes_for_server(&server_name);
+        let shared_id =
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(self.next_request_id));
+        let working_directory = self.working_directory.clone();
+        let taken = std::mem::take(&mut self.servers);
 
-            let mut cursor = None;
-            loop {
-                let request_id = self.take_request_id();
-                let response = {
-                    let server = self.server_mut(&server_name)?;
-                    let process = server.process.as_mut().ok_or_else(|| {
-                        McpServerManagerError::InvalidResponse {
-                            server_name: server_name.clone(),
-                            method: "tools/list",
-                            details: "server process missing after initialization".to_string(),
-                        }
-                    })?;
-                    process
-                        .list_tools(
-                            request_id,
-                            Some(McpListToolsParams {
-                                cursor: cursor.clone(),
-                            }),
-                        )
-                        .await?
-                };
+        let mut join_set = tokio::task::JoinSet::new();
+        for (server_name, server) in taken {
+            let shared_id = std::sync::Arc::clone(&shared_id);
+            let working_directory = working_directory.clone();
+            join_set.spawn(async move {
+                discover_single_server_tools(server_name, server, working_directory, shared_id)
+                    .await
+            });
+        }
 
-                if let Some(error) = response.error {
-                    return Err(McpServerManagerError::JsonRpc {
-                        server_name: server_name.clone(),
+        let mut outcomes: BTreeMap<String, Result<Vec<ManagedMcpTool>, McpServerManagerError>> =
+            BTreeMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((server_name, server, result)) => {
+                    self.servers.insert(server_name.clone(), server);
+                    outcomes.insert(server_name, result);
+                }
+                Err(join_error) => {
+                    return Err(McpServerManagerError::InvalidResponse {
+                        server_name: String::new(),
                         method: "tools/list",
-                        error,
+                        details: format!("MCP discovery task failed: {join_error}"),
                     });
                 }
+            }
+        }
+        self.next_request_id = shared_id.load(std::sync::atomic::Ordering::Relaxed);
 
-                let result =
-                    response
-                        .result
-                        .ok_or_else(|| McpServerManagerError::InvalidResponse {
-                            server_name: server_name.clone(),
-                            method: "tools/list",
-                            details: "missing result payload".to_string(),
-                        })?;
-
-                for tool in result.tools {
-                    let qualified_name = mcp_tool_name(&server_name, &tool.name);
-                    self.tool_index.insert(
-                        qualified_name.clone(),
-                        ToolRoute {
-                            server_name: server_name.clone(),
-                            raw_name: tool.name.clone(),
-                        },
-                    );
-                    discovered_tools.push(ManagedMcpTool {
+        let mut discovered_tools = Vec::new();
+        for server_name in server_names {
+            let result = outcomes.remove(&server_name).ok_or_else(|| {
+                McpServerManagerError::UnknownServer {
+                    server_name: server_name.clone(),
+                }
+            })?;
+            let tools = result?;
+            self.clear_routes_for_server(&server_name);
+            for tool in tools {
+                self.tool_index.insert(
+                    tool.qualified_name.clone(),
+                    ToolRoute {
                         server_name: server_name.clone(),
-                        qualified_name,
-                        raw_name: tool.name.clone(),
-                        tool,
-                    });
-                }
-
-                match result.next_cursor {
-                    Some(next_cursor) => cursor = Some(next_cursor),
-                    None => break,
-                }
+                        raw_name: tool.raw_name.clone(),
+                    },
+                );
+                discovered_tools.push(tool);
             }
         }
 
@@ -539,83 +529,160 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<(), McpServerManagerError> {
-        let needs_spawn = self
-            .servers
-            .get(server_name)
-            .map(|server| server.process.is_none())
-            .ok_or_else(|| McpServerManagerError::UnknownServer {
-                server_name: server_name.to_string(),
-            })?;
+        let working_directory = self.working_directory.clone();
+        let next_id = self.next_request_id;
+        let shared_id = std::sync::atomic::AtomicU64::new(next_id);
+        let server = self.server_mut(server_name)?;
+        let result = ensure_managed_server_ready(
+            server_name,
+            server,
+            working_directory.as_deref(),
+            &shared_id,
+        )
+        .await;
+        self.next_request_id = shared_id.load(std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+}
 
-        if needs_spawn {
-            let directory = self.working_directory.clone();
-            let server = self.server_mut(server_name)?;
-            server.process = Some(spawn_mcp_stdio_process_in_directory(
-                &server.bootstrap,
-                directory.as_deref(),
-            )?);
-            server.initialized = false;
-        }
-
-        let needs_initialize = self
-            .servers
-            .get(server_name)
-            .map(|server| !server.initialized)
-            .ok_or_else(|| McpServerManagerError::UnknownServer {
-                server_name: server_name.to_string(),
-            })?;
-
-        if needs_initialize {
-            let request_id = self.take_request_id();
-            let response = {
-                let server = self.server_mut(server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
-                    McpServerManagerError::InvalidResponse {
-                        server_name: server_name.to_string(),
-                        method: "initialize",
-                        details: "server process missing before initialize".to_string(),
-                    }
-                })?;
-                process
-                    .initialize(request_id, default_initialize_params())
-                    .await?
-            };
+async fn discover_single_server_tools(
+    server_name: String,
+    mut server: ManagedMcpServer,
+    working_directory: Option<PathBuf>,
+    next_request_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> (
+    String,
+    ManagedMcpServer,
+    Result<Vec<ManagedMcpTool>, McpServerManagerError>,
+) {
+    let result = async {
+        ensure_managed_server_ready(
+            &server_name,
+            &mut server,
+            working_directory.as_deref(),
+            &next_request_id,
+        )
+        .await?;
+        let mut discovered = Vec::new();
+        let mut cursor = None;
+        loop {
+            let id = next_request_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let request_id = JsonRpcId::Number(id);
+            let process =
+                server
+                    .process
+                    .as_mut()
+                    .ok_or_else(|| McpServerManagerError::InvalidResponse {
+                        server_name: server_name.clone(),
+                        method: "tools/list",
+                        details: "server process missing after initialization".to_string(),
+                    })?;
+            let response = process
+                .list_tools(
+                    request_id,
+                    Some(McpListToolsParams {
+                        cursor: cursor.clone(),
+                    }),
+                )
+                .await?;
 
             if let Some(error) = response.error {
                 return Err(McpServerManagerError::JsonRpc {
-                    server_name: server_name.to_string(),
-                    method: "initialize",
+                    server_name: server_name.clone(),
+                    method: "tools/list",
                     error,
                 });
             }
 
-            if response.result.is_none() {
-                return Err(McpServerManagerError::InvalidResponse {
-                    server_name: server_name.to_string(),
-                    method: "initialize",
+            let result = response
+                .result
+                .ok_or_else(|| McpServerManagerError::InvalidResponse {
+                    server_name: server_name.clone(),
+                    method: "tools/list",
                     details: "missing result payload".to_string(),
+                })?;
+
+            for tool in result.tools {
+                let qualified_name = mcp_tool_name(&server_name, &tool.name);
+                discovered.push(ManagedMcpTool {
+                    server_name: server_name.clone(),
+                    qualified_name,
+                    raw_name: tool.name.clone(),
+                    tool,
                 });
             }
 
-            {
-                let server = self.server_mut(server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
-                    McpServerManagerError::InvalidResponse {
-                        server_name: server_name.to_string(),
-                        method: "notifications/initialized",
-                        details: "server process missing before initialized notification"
-                            .to_string(),
-                    }
-                })?;
-                process.notify_initialized().await?;
+            match result.next_cursor {
+                Some(next_cursor) => cursor = Some(next_cursor),
+                None => break,
             }
+        }
+        Ok(discovered)
+    }
+    .await;
+    (server_name, server, result)
+}
 
-            let server = self.server_mut(server_name)?;
-            server.initialized = true;
+async fn ensure_managed_server_ready(
+    server_name: &str,
+    server: &mut ManagedMcpServer,
+    working_directory: Option<&Path>,
+    next_request_id: &std::sync::atomic::AtomicU64,
+) -> Result<(), McpServerManagerError> {
+    if server.process.is_none() {
+        server.process = Some(spawn_mcp_stdio_process_in_directory(
+            &server.bootstrap,
+            working_directory,
+        )?);
+        server.initialized = false;
+    }
+
+    if !server.initialized {
+        let id = next_request_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request_id = JsonRpcId::Number(id);
+        let process =
+            server
+                .process
+                .as_mut()
+                .ok_or_else(|| McpServerManagerError::InvalidResponse {
+                    server_name: server_name.to_string(),
+                    method: "initialize",
+                    details: "server process missing before initialize".to_string(),
+                })?;
+        let response = process
+            .initialize(request_id, default_initialize_params())
+            .await?;
+
+        if let Some(error) = response.error {
+            return Err(McpServerManagerError::JsonRpc {
+                server_name: server_name.to_string(),
+                method: "initialize",
+                error,
+            });
         }
 
-        Ok(())
+        if response.result.is_none() {
+            return Err(McpServerManagerError::InvalidResponse {
+                server_name: server_name.to_string(),
+                method: "initialize",
+                details: "missing result payload".to_string(),
+            });
+        }
+
+        let process =
+            server
+                .process
+                .as_mut()
+                .ok_or_else(|| McpServerManagerError::InvalidResponse {
+                    server_name: server_name.to_string(),
+                    method: "notifications/initialized",
+                    details: "server process missing before initialized notification".to_string(),
+                })?;
+        process.notify_initialized().await?;
+        server.initialized = true;
     }
+
+    Ok(())
 }
 
 #[derive(Debug)]

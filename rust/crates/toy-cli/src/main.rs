@@ -15,10 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use api::{
-    AnthropicClient, ApiProtocol, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock,
-    InputMessage, MessageRequest, MessageResponse, OutputContentBlock,
-    StreamEvent as ApiStreamEvent, SystemPrompt, ToolChoice, ToolDefinition,
-    ToolResultContentBlock,
+    AnthropicClient, ApiProtocol, AuthSource, CacheControl, ContentBlockDelta, MessageRequest,
+    MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent, SystemPrompt, ToolChoice,
+    ToolDefinition,
 };
 
 use commands::{
@@ -3012,7 +3011,7 @@ impl AnthropicRuntimeClient {
         let mut message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: max_tokens_for_model(&self.model),
-            messages: convert_messages(&request.messages),
+            messages: tools::api_bridge::convert_messages(&request.messages),
             system: SystemPrompt::from_sections(&request.system_prompt),
             tool_choice: (!definitions.is_empty()).then_some(ToolChoice::Auto),
             tools: (!definitions.is_empty()).then_some(definitions),
@@ -3051,6 +3050,7 @@ impl AnthropicRuntimeClient {
             let mut events = Vec::new();
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
+            let mut usage_acc = tools::api_bridge::StreamUsageAccumulator::default();
             let show_thinking = emit_output && show_thinking_enabled();
             let mut thinking_open = false;
 
@@ -3062,6 +3062,7 @@ impl AnthropicRuntimeClient {
                 let first_event = events.len();
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
+                        usage_acc.record_start(&start.message.usage);
                         for block in start.message.content {
                             push_output_block(
                                 block,
@@ -3143,14 +3144,14 @@ impl AnthropicRuntimeClient {
                         }
                     }
                     ApiStreamEvent::MessageDelta(delta) => {
-                        events.push(AssistantEvent::Usage(TokenUsage {
-                            input_tokens: delta.usage.input_tokens,
-                            output_tokens: delta.usage.output_tokens,
-                            cache_creation_input_tokens: delta.usage.cache_creation_input_tokens,
-                            cache_read_input_tokens: delta.usage.cache_read_input_tokens,
-                        }));
+                        events.push(AssistantEvent::Usage(
+                            usage_acc.record_delta(&delta.usage),
+                        ));
                     }
                     ApiStreamEvent::MessageStop(_) => {
+                        if let Some(usage) = usage_acc.finish() {
+                            events.push(AssistantEvent::Usage(usage));
+                        }
                         saw_stop = true;
                         if let Some(renderer) = &renderer {
                             if let Some(rendered) = markdown_stream.flush(renderer) {
@@ -3760,10 +3761,15 @@ impl ToolExecutor for CliToolExecutor {
                             let res = serde_json::from_str::<serde_json::Value>(input)
                                 .map_err(|error| format!("invalid tool input JSON: {error}"))
                                 .and_then(|value| {
-                                    tools::execute_tool_in_cwd(cwd, tool_name, &value)
-                                        .unwrap_or_else(|| {
-                                            Err(format!("unsupported read-only tool: {tool_name}"))
-                                        })
+                                    tools::execute_tool_in_cwd_with_context(
+                                        cwd,
+                                        tool_name,
+                                        &value,
+                                        Some(context),
+                                    )
+                                    .unwrap_or_else(|| {
+                                        Err(format!("unsupported read-only tool: {tool_name}"))
+                                    })
                                 });
                             let mut structured = match res {
                                 Ok(output) => runtime::ToolResult::success(output),
@@ -3996,47 +4002,6 @@ fn render_message_preview(message: &ConversationMessage) -> String {
     } else {
         preview
     }
-}
-
-fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
-    messages
-        .iter()
-        .filter_map(|message| {
-            let role = match message.role {
-                MessageRole::System | MessageRole::User | MessageRole::Tool => "user",
-                MessageRole::Assistant => "assistant",
-            };
-            let content = message
-                .blocks
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { text } => InputContentBlock::Text { text: text.clone() },
-                    ContentBlock::ToolUse { id, name, input } => InputContentBlock::ToolUse {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: serde_json::from_str(input)
-                            .unwrap_or_else(|_| serde_json::json!({ "raw": input })),
-                    },
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        output,
-                        is_error,
-                        ..
-                    } => InputContentBlock::ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content: vec![ToolResultContentBlock::Text {
-                            text: output.clone(),
-                        }],
-                        is_error: *is_error,
-                    },
-                })
-                .collect::<Vec<_>>();
-            (!content.is_empty()).then(|| InputMessage {
-                role: role.to_string(),
-                content,
-            })
-        })
-        .collect()
 }
 
 fn print_jsonl_help_to(out: &mut impl Write) -> io::Result<()> {
@@ -4802,7 +4767,7 @@ mod tests {
             },
         ];
 
-        let converted = super::convert_messages(&messages);
+        let converted = tools::api_bridge::convert_messages(&messages);
         assert_eq!(converted.len(), 3);
         assert_eq!(converted[1].role, "assistant");
         assert_eq!(converted[2].role, "user");

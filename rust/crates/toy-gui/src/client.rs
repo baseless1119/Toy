@@ -4,13 +4,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::{
-    AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock, InputMessage,
-    MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent,
-    SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, MessageRequest, MessageResponse,
+    OutputContentBlock, StreamEvent as ApiStreamEvent, SystemPrompt, ToolChoice, ToolDefinition,
 };
+#[cfg(test)]
+use runtime::ConversationMessage;
 use runtime::{
-    ApiClient, ApiRequest, AssistantEvent, ContentBlock, ConversationMessage, MessageRole,
-    RunContext, RuntimeError, Session, TokenBudget, TokenUsage,
+    ApiClient, ApiRequest, AssistantEvent, ContentBlock, RunContext, RuntimeError, Session,
+    TokenBudget,
 };
 
 use crate::settings::{ApiProtocol, Settings, TokenKind};
@@ -56,6 +57,7 @@ pub struct GuiApiClient {
     stateful_gateway: bool,
     cancel: Arc<AtomicBool>,
     tx: Sender<UiEvent>,
+    repaint: Option<eframe::egui::Context>,
 }
 
 impl GuiApiClient {
@@ -93,7 +95,13 @@ impl GuiApiClient {
             stateful_gateway: settings.protocol == ApiProtocol::CodexAppServer,
             cancel,
             tx,
+            repaint: None,
         })
+    }
+
+    pub(crate) fn with_repaint(mut self, repaint: Option<eframe::egui::Context>) -> Self {
+        self.repaint = repaint;
+        self
     }
 
     pub(crate) fn with_mcp(mut self, mcp: Option<tools::mcp_host::McpHostHandle>) -> Self {
@@ -118,7 +126,11 @@ impl GuiApiClient {
         if let UiEvent::ThinkingDelta(text) = &event {
             crate::app::append_bounded(&mut self.thinking.borrow_mut(), text, 80_000);
         }
-        let _ = self.tx.send(event);
+        if self.tx.send(event).is_ok() {
+            if let Some(ctx) = &self.repaint {
+                ctx.request_repaint();
+            }
+        }
     }
 
     /// Trae 反代按 `metadata.user_id` 识别客户端、按 `metadata.session_id` 恢复会话。
@@ -590,7 +602,7 @@ impl GuiApiClient {
         let mut message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
-            messages: convert_messages(&conversation.messages),
+            messages: tools::api_bridge::convert_messages(&conversation.messages),
             system: SystemPrompt::from_sections(&request.system_prompt),
             tool_choice: (!definitions.is_empty()).then_some(ToolChoice::Auto),
             tools: (!definitions.is_empty()).then_some(definitions),
@@ -606,6 +618,7 @@ impl GuiApiClient {
             let mut events = Vec::new();
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
+            let mut usage_acc = tools::api_bridge::StreamUsageAccumulator::default();
 
             loop {
                 if context.is_cancelled() {
@@ -640,6 +653,7 @@ impl GuiApiClient {
                 let first_event = events.len();
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
+                        usage_acc.record_start(&start.message.usage);
                         for block in start.message.content {
                             self.handle_block(block, &mut events, &mut pending_tool);
                         }
@@ -671,14 +685,12 @@ impl GuiApiClient {
                         }
                     }
                     ApiStreamEvent::MessageDelta(delta) => {
-                        events.push(AssistantEvent::Usage(TokenUsage {
-                            input_tokens: delta.usage.input_tokens,
-                            output_tokens: delta.usage.output_tokens,
-                            cache_creation_input_tokens: delta.usage.cache_creation_input_tokens,
-                            cache_read_input_tokens: delta.usage.cache_read_input_tokens,
-                        }));
+                        events.push(AssistantEvent::Usage(usage_acc.record_delta(&delta.usage)));
                     }
                     ApiStreamEvent::MessageStop(_) => {
+                        if let Some(usage) = usage_acc.finish() {
+                            events.push(AssistantEvent::Usage(usage));
+                        }
                         saw_stop = true;
                         events.push(AssistantEvent::MessageStop);
                     }
@@ -691,6 +703,9 @@ impl GuiApiClient {
             }
 
             if !saw_stop && has_payload(&events) {
+                if let Some(usage) = usage_acc.finish() {
+                    events.push(AssistantEvent::Usage(usage));
+                }
                 events.push(AssistantEvent::MessageStop);
             }
 
@@ -725,61 +740,25 @@ impl GuiApiClient {
         events: &mut Vec<AssistantEvent>,
         pending_tool: &mut Option<(String, String, String)>,
     ) {
-        match block {
-            OutputContentBlock::Text { text } => {
-                if !text.is_empty() {
-                    events.push(AssistantEvent::TextDelta(text));
-                }
-            }
-            OutputContentBlock::ToolUse { id, name, input } => {
-                let initial_input = if input.is_object()
-                    && input.as_object().is_some_and(serde_json::Map::is_empty)
-                {
-                    String::new()
-                } else {
-                    input.to_string()
-                };
-                *pending_tool = Some((id, name, initial_input));
-            }
-            OutputContentBlock::Thinking { thinking, .. } => {
-                if self.show_thinking && !thinking.is_empty() {
+        tools::api_bridge::push_output_block_with_thinking(
+            block,
+            events,
+            pending_tool,
+            true,
+            |thinking| {
+                if self.show_thinking {
                     self.emit(UiEvent::ThinkingDelta(thinking));
                 }
-            }
-        }
+            },
+        );
     }
 
     fn response_to_events(&self, response: MessageResponse) -> Vec<AssistantEvent> {
-        let mut events = Vec::new();
-        for block in response.content {
-            match block {
-                OutputContentBlock::Text { text } => {
-                    if !text.is_empty() {
-                        events.push(AssistantEvent::TextDelta(text));
-                    }
-                }
-                OutputContentBlock::ToolUse { id, name, input } => {
-                    events.push(AssistantEvent::ToolUse {
-                        id,
-                        name,
-                        input: input.to_string(),
-                    });
-                }
-                OutputContentBlock::Thinking { thinking, .. } => {
-                    if self.show_thinking && !thinking.is_empty() {
-                        self.emit(UiEvent::ThinkingDelta(thinking));
-                    }
-                }
+        tools::api_bridge::response_to_events_with_thinking(response, |thinking| {
+            if self.show_thinking {
+                self.emit(UiEvent::ThinkingDelta(thinking));
             }
-        }
-        events.push(AssistantEvent::Usage(TokenUsage {
-            input_tokens: response.usage.input_tokens,
-            output_tokens: response.usage.output_tokens,
-            cache_creation_input_tokens: response.usage.cache_creation_input_tokens,
-            cache_read_input_tokens: response.usage.cache_read_input_tokens,
-        }));
-        events.push(AssistantEvent::MessageStop);
-        events
+        })
     }
 }
 
@@ -871,47 +850,6 @@ fn trim_tool_results(session: &mut Session, budget: TokenBudget) {
             excess = excess.saturating_sub(saved);
         }
     }
-}
-
-fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
-    messages
-        .iter()
-        .filter_map(|message| {
-            let role = match message.role {
-                MessageRole::System | MessageRole::User | MessageRole::Tool => "user",
-                MessageRole::Assistant => "assistant",
-            };
-            let content = message
-                .blocks
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { text } => InputContentBlock::Text { text: text.clone() },
-                    ContentBlock::ToolUse { id, name, input } => InputContentBlock::ToolUse {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: serde_json::from_str(input)
-                            .unwrap_or_else(|_| serde_json::json!({ "raw": input })),
-                    },
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        output,
-                        is_error,
-                        ..
-                    } => InputContentBlock::ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content: vec![ToolResultContentBlock::Text {
-                            text: output.clone(),
-                        }],
-                        is_error: *is_error,
-                    },
-                })
-                .collect::<Vec<_>>();
-            (!content.is_empty()).then(|| InputMessage {
-                role: role.to_string(),
-                content,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

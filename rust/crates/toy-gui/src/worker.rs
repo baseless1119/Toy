@@ -127,9 +127,42 @@ pub struct TurnRequest {
     pub user_input: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct EventSink {
+    tx: Sender<UiEvent>,
+    ctx: Option<eframe::egui::Context>,
+}
+
+impl EventSink {
+    pub(crate) fn new(tx: Sender<UiEvent>, ctx: Option<eframe::egui::Context>) -> Self {
+        Self { tx, ctx }
+    }
+
+    pub(crate) fn send(&self, event: UiEvent) -> Result<(), ()> {
+        self.tx.send(event).map_err(|_| ())?;
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+}
+
 /// One Runtime owns the entire canonical-session batch. No lock covers provider,
 /// tools, persistence or UI output; only host queue/ownership metadata is shared.
 pub fn spawn_turn(request: TurnRequest, tx: Sender<UiEvent>, control: TurnControl) {
+    spawn_turn_with_sink(request, EventSink::new(tx, None), control);
+}
+
+pub(crate) fn spawn_turn_notifying(
+    request: TurnRequest,
+    tx: Sender<UiEvent>,
+    control: TurnControl,
+    ctx: eframe::egui::Context,
+) {
+    spawn_turn_with_sink(request, EventSink::new(tx, Some(ctx)), control);
+}
+
+fn spawn_turn_with_sink(request: TurnRequest, sink: EventSink, control: TurnControl) {
     std::thread::spawn(move || {
         let checkpoint = Arc::new(std::sync::Mutex::new(runtime::TurnCheckpointRecorder::new(
             request.project_root.clone(),
@@ -139,7 +172,7 @@ pub fn spawn_turn(request: TurnRequest, tx: Sender<UiEvent>, control: TurnContro
         let prepared = control.token().and_then(|cancel| {
             prepare_conversation(
                 &request,
-                &tx,
+                &sink,
                 &cancel,
                 Some(control.clone()),
                 Arc::clone(&checkpoint),
@@ -148,20 +181,20 @@ pub fn spawn_turn(request: TurnRequest, tx: Sender<UiEvent>, control: TurnContro
         let mut conversation = match prepared {
             Ok(conversation) => conversation,
             Err(error) => {
-                discard_inputs(&control, &tx, &error);
-                let _ = tx.send(finish_unstarted(request, error));
+                discard_inputs(&control, &sink, &error);
+                let _ = sink.send(finish_unstarted(request, error));
                 return;
             }
         };
         let mut prompter = GuiPermissionPrompter {
-            tx: tx.clone(),
+            tx: sink.clone(),
             granted_tools: HashSet::new(),
             control: control.clone(),
         };
         run_batch_with_checkpoint(
             &mut conversation,
             &request,
-            &tx,
+            &sink,
             &control,
             &mut prompter,
             Some(&checkpoint),
@@ -169,7 +202,7 @@ pub fn spawn_turn(request: TurnRequest, tx: Sender<UiEvent>, control: TurnContro
     });
 }
 
-fn discard_inputs(control: &TurnControl, tx: &Sender<UiEvent>, reason: &str) {
+fn discard_inputs(control: &TurnControl, tx: &EventSink, reason: &str) {
     if let Ok(ids) = control.close() {
         if !ids.is_empty() {
             let _ = tx.send(UiEvent::InputsDiscarded {
@@ -188,13 +221,14 @@ fn run_batch<C: runtime::ApiClient, T: ToolExecutor>(
     control: &TurnControl,
     prompter: &mut dyn runtime::PermissionPrompter,
 ) {
-    run_batch_with_checkpoint(conversation, request, tx, control, prompter, None);
+    let sink = EventSink::new(tx.clone(), None);
+    run_batch_with_checkpoint(conversation, request, &sink, control, prompter, None);
 }
 
 fn run_batch_with_checkpoint<C: runtime::ApiClient, T: ToolExecutor>(
     conversation: &mut ConversationRuntime<C, T>,
     request: &TurnRequest,
-    tx: &Sender<UiEvent>,
+    tx: &EventSink,
     control: &TurnControl,
     prompter: &mut dyn runtime::PermissionPrompter,
     checkpoint: Option<&Arc<std::sync::Mutex<runtime::TurnCheckpointRecorder>>>,
@@ -258,7 +292,7 @@ fn run_batch_with_checkpoint<C: runtime::ApiClient, T: ToolExecutor>(
 fn run_owner<C: runtime::ApiClient, T: ToolExecutor>(
     conversation: &mut ConversationRuntime<C, T>,
     request: &TurnRequest,
-    tx: &Sender<UiEvent>,
+    tx: &EventSink,
     control: &TurnControl,
     prompter: &mut dyn runtime::PermissionPrompter,
     owner: queue::Input,
@@ -383,7 +417,7 @@ fn run_owner<C: runtime::ApiClient, T: ToolExecutor>(
 
 fn prepare_conversation(
     request: &TurnRequest,
-    tx: &Sender<UiEvent>,
+    tx: &EventSink,
     cancel: &Arc<AtomicBool>,
     control: Option<TurnControl>,
     checkpoint: Arc<std::sync::Mutex<runtime::TurnCheckpointRecorder>>,
@@ -406,12 +440,15 @@ fn prepare_conversation_with_skills(
         request.session_id.clone(),
         request.user_input.clone(),
     )));
-    prepare_conversation_with_skills_and_checkpoint(request, tx, cancel, None, skills, checkpoint)
+    let sink = EventSink::new(tx.clone(), None);
+    prepare_conversation_with_skills_and_checkpoint(
+        request, &sink, cancel, None, skills, checkpoint,
+    )
 }
 
 fn prepare_conversation_with_skills_and_checkpoint(
     request: &TurnRequest,
-    tx: &Sender<UiEvent>,
+    tx: &EventSink,
     cancel: &Arc<AtomicBool>,
     control: Option<TurnControl>,
     skills: runtime::SkillIndex,
@@ -433,7 +470,7 @@ fn prepare_conversation_with_skills_and_checkpoint(
     )
     .map_err(|error| format!("构建系统提示失败: {error}"))?;
     tx.send(UiEvent::SkillDiagnostics(skills.diagnostics))
-        .map_err(|_| "Skill diagnostics receiver disconnected".to_string())?;
+        .map_err(|()| "Skill diagnostics receiver disconnected".to_string())?;
     let config = ConfigLoader::default_for(request.project_root.clone())
         .load()
         .map_err(|error| format!("读取项目配置失败: {error}"))?;
@@ -453,7 +490,9 @@ fn prepare_conversation_with_skills_and_checkpoint(
     if !command.is_empty() {
         features = features.with_verification_command(command.to_owned());
     }
-    let client = GuiApiClient::new(&request.settings, tx.clone(), cancel.clone())?.with_mcp(mcp);
+    let client = GuiApiClient::new(&request.settings, tx.tx.clone(), cancel.clone())?
+        .with_repaint(tx.ctx.clone())
+        .with_mcp(mcp);
     let executor = GuiToolExecutor {
         agent_backend: client.agent_backend(request.permission_mode),
         cancel: cancel.clone(),
@@ -586,7 +625,7 @@ fn permission_policy(mode: PermissionMode) -> PermissionPolicy {
 }
 
 struct GuiPermissionPrompter {
-    tx: Sender<UiEvent>,
+    tx: EventSink,
     granted_tools: HashSet<String>,
     control: TurnControl,
 }
@@ -654,7 +693,7 @@ struct GuiToolExecutor {
     cancel: Arc<AtomicBool>,
     control: Option<TurnControl>,
     project_root: PathBuf,
-    tx: Sender<UiEvent>,
+    tx: EventSink,
     checkpoint: Arc<std::sync::Mutex<runtime::TurnCheckpointRecorder>>,
 }
 
@@ -877,7 +916,7 @@ impl GuiToolExecutor {
                 steps: parsed.steps,
                 reply,
             })
-            .map_err(|_| ToolError::new("计划确认界面已关闭，计划未生效"))?;
+            .map_err(|()| ToolError::new("计划确认界面已关闭，计划未生效"))?;
         loop {
             if context.is_cancelled() {
                 return Err(ToolError::new("已停止生成"));
@@ -940,7 +979,9 @@ impl GuiToolExecutor {
                 }
             }
         }
-        if let Some(result) = tools::execute_tool_in_cwd(&self.project_root, tool_name, &value) {
+        if let Some(result) =
+            tools::execute_tool_in_cwd_with_context(&self.project_root, tool_name, &value, context)
+        {
             return match result {
                 Ok(output) => Ok(cap_tool_output(&self.project_root, tool_name, &output)),
                 Err(error) => Err(ToolError::new(cap_tool_output(
@@ -1130,7 +1171,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             control: None,
             project_root: root.clone(),
-            tx,
+            tx: EventSink::new(tx, None),
             checkpoint: Arc::new(std::sync::Mutex::new(runtime::TurnCheckpointRecorder::new(
                 root.clone(),
                 "cancelled".into(),

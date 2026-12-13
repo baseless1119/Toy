@@ -1183,7 +1183,10 @@ where
                                     )
                                     && !context.is_cancelled()
                                 {
-                                    std::thread::sleep(std::time::Duration::from_millis(500));
+                                    sleep_cancellable(
+                                        std::time::Duration::from_millis(500),
+                                        context,
+                                    );
                                     if !context.is_cancelled() {
                                         tool_result =
                                             self.tool_executor.execute_result_with_context(
@@ -1918,6 +1921,18 @@ fn flush_text_block(text: &mut String, blocks: &mut Vec<ContentBlock>) {
         blocks.push(ContentBlock::Text {
             text: std::mem::take(text),
         });
+    }
+}
+
+fn sleep_cancellable(duration: std::time::Duration, context: &RunContext) {
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+    let deadline = std::time::Instant::now() + duration;
+    while !context.is_cancelled() {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(SLICE));
     }
 }
 
