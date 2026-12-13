@@ -19,6 +19,7 @@ use tokio::io::AsyncReadExt;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command as TokioCommand;
 use tokio::runtime::Builder;
+#[cfg(windows)]
 use tokio::time::timeout;
 
 use crate::conversation::RunContext;
