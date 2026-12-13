@@ -11,7 +11,7 @@ use std::time::Instant;
 use api::{
     AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock, InputMessage,
     MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent,
-    SystemPrompt, SystemPromptBlock, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 use runtime::{
     load_system_prompt_with_user_instructions, ApiClient, ApiRequest, AssistantEvent, ConfigLoader,
@@ -123,7 +123,10 @@ pub fn spawn_turn(
         let conversation = ConversationRuntime::new_with_features(
             Session::new(),
             api_client,
-            BridgeToolExecutor { progress },
+            BridgeToolExecutor {
+                progress,
+                project_root: request.project_root.clone(),
+            },
             permission_policy(),
             system_prompt,
             feature_config,
@@ -163,31 +166,127 @@ fn permission_policy() -> PermissionPolicy {
 
 struct BridgeToolExecutor {
     progress: Arc<Mutex<Progress>>,
+    project_root: PathBuf,
 }
 
 impl ToolExecutor for BridgeToolExecutor {
+    fn supports_parallel_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute_read_only_batch(
+        &mut self,
+        calls: &[(&str, &str)],
+        context: &RunContext,
+    ) -> Vec<runtime::ToolResult> {
+        const MAX_PARALLEL_READ_ONLY: usize = 8;
+        let cwd = &self.project_root;
+        let mut results = Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(MAX_PARALLEL_READ_ONLY) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&(tool_name, input)| {
+                        scope.spawn(move || {
+                            let started = Instant::now();
+                            if context.is_cancelled() {
+                                let mut res = runtime::ToolResult::error("cancelled");
+                                res.timed_out = context.is_timed_out();
+                                res.cancelled = !res.timed_out;
+                                return res;
+                            }
+                            let res = serde_json::from_str::<serde_json::Value>(input)
+                                .map_err(|error| format!("invalid tool input JSON: {error}"))
+                                .and_then(|value| {
+                                    tools::execute_tool_in_cwd(cwd, tool_name, &value)
+                                        .unwrap_or_else(|| {
+                                            Err(format!("unsupported read-only tool: {tool_name}"))
+                                        })
+                                });
+                            let mut structured = match res {
+                                Ok(output) => {
+                                    runtime::ToolResult::success(cap_tool_output(&output))
+                                }
+                                Err(error) => runtime::ToolResult::error(cap_tool_output(&error)),
+                            };
+                            structured.duration_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            structured
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    results.push(
+                        handle.join().unwrap_or_else(|_| {
+                            runtime::ToolResult::error("read-only tool panicked")
+                        }),
+                    );
+                }
+            });
+        }
+        results
+    }
+
+    fn execute_with_context(
+        &mut self,
+        tool_name: &str,
+        input: &str,
+        context: &RunContext,
+    ) -> Result<String, ToolError> {
+        let value = serde_json::from_str::<serde_json::Value>(input)
+            .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        set_tool(&self.progress, Some(tool_name));
+        let raw = if tool_name == "bash" {
+            serde_json::from_value::<runtime::BashCommandInput>(value)
+                .map_err(|error| format!("invalid bash input: {error}"))
+                .and_then(|command| {
+                    runtime::execute_bash_with_context(command, context)
+                        .map_err(|error| error.to_string())
+                })
+                .and_then(|output| {
+                    serde_json::to_string_pretty(&output).map_err(|error| error.to_string())
+                })
+        } else if let Some(result) =
+            tools::execute_tool_in_cwd(&self.project_root, tool_name, &value)
+        {
+            result
+        } else {
+            tools::execute_tool(tool_name, &value)
+        };
+        set_tool(&self.progress, None);
+        match raw {
+            Ok(output) => Ok(cap_tool_output(&output)),
+            Err(error) => Err(ToolError::new(cap_tool_output(&error))),
+        }
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         let value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
         set_tool(&self.progress, Some(tool_name));
-        let result = match tools::execute_tool(tool_name, &value) {
+        let raw = tools::execute_tool_in_cwd(&self.project_root, tool_name, &value)
+            .unwrap_or_else(|| tools::execute_tool(tool_name, &value));
+        set_tool(&self.progress, None);
+        match raw {
             Ok(output) => Ok(cap_tool_output(&output)),
             Err(error) => Err(ToolError::new(cap_tool_output(&error))),
-        };
-        set_tool(&self.progress, None);
-        result
+        }
     }
 }
 
 fn cap_tool_output(output: &str) -> String {
+    if output.len() <= MAX_TOOL_OUTPUT_CHARS {
+        return output.to_string();
+    }
     let total = output.chars().count();
     if total <= MAX_TOOL_OUTPUT_CHARS {
         return output.to_string();
     }
-    let truncated = output
-        .chars()
-        .take(MAX_TOOL_OUTPUT_CHARS)
-        .collect::<String>();
+    let end = output
+        .char_indices()
+        .nth(MAX_TOOL_OUTPUT_CHARS)
+        .map_or(output.len(), |(index, _)| index);
+    let truncated = &output[..end];
     format!(
         "{truncated}\n\n[输出过长，已截断：共 {total} 字符，仅保留前 {MAX_TOOL_OUTPUT_CHARS} 字符]"
     )
@@ -218,12 +317,28 @@ fn today() -> String {
     )
 }
 
+fn shared_bridge_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("toy-feishu-io")
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 struct BridgeApiClient {
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
     client: AnthropicClient,
     model: String,
     max_tokens: u32,
-    allowed_tools: Option<Vec<String>>,
+    cached_tools: Vec<ToolDefinition>,
 }
 
 impl BridgeApiClient {
@@ -233,7 +348,7 @@ impl BridgeApiClient {
                 "Feishu 暂不支持 Codex 有状态网关；请选择 Anthropic 或 OpenAI 协议".to_string(),
             );
         }
-        let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+        let runtime = shared_bridge_runtime()?;
         let token = settings.token.trim().to_string();
         if token.is_empty() {
             return Err("请先在 ~/.toy/gui.json 中填写 token".to_string());
@@ -248,12 +363,6 @@ impl BridgeApiClient {
         } else {
             base_url.to_string()
         };
-        let mut client = AnthropicClient::from_auth(auth)
-            .with_base_url(base_url)
-            .with_protocol(settings.protocol)
-            .with_user_agent(Some(settings.user_agent.clone()))
-            .with_accept_invalid_certs(settings.accept_invalid_certs)
-            .map_err(|error| error.to_string())?;
         let configured = settings.ca_cert_path.trim();
         let ca_path = if configured.is_empty() {
             std::env::var_os("TOY_CA_CERT")
@@ -262,20 +371,29 @@ impl BridgeApiClient {
         } else {
             Some(std::path::PathBuf::from(configured))
         };
-        if let Some(path) = ca_path {
-            if settings.accept_invalid_certs {
-                return Err("配置 CA 证书时必须关闭“跳过 TLS 证书校验”".into());
-            }
-            client = client
-                .with_ca_certificate_from_path(&path)
-                .map_err(|error| format!("CA 证书 {} 加载失败: {error}", path.display()))?;
+        if ca_path.is_some() && settings.accept_invalid_certs {
+            return Err("配置 CA 证书时必须关闭“跳过 TLS 证书校验”".into());
         }
+        let client = AnthropicClient::from_auth(auth)
+            .with_base_url(base_url)
+            .with_protocol(settings.protocol)
+            .with_user_agent(Some(settings.user_agent.clone()))
+            .with_transport(false, settings.accept_invalid_certs, ca_path.as_deref())
+            .map_err(|error| {
+                if let Some(path) = &ca_path {
+                    format!("CA 证书 {} 加载失败: {error}", path.display())
+                } else {
+                    error.to_string()
+                }
+            })?;
+        let allowed_tools = allowed_tool_names(settings.tool_tier);
+        let cached_tools = tool_definitions(allowed_tools.as_ref());
         Ok(Self {
             runtime,
             client,
             model: settings.model.trim().to_string(),
             max_tokens: settings.max_tokens.max(1),
-            allowed_tools: allowed_tool_names(settings.tool_tier),
+            cached_tools,
         })
     }
 
@@ -334,30 +452,39 @@ impl BridgeApiClient {
     }
 }
 
-impl ApiClient for BridgeApiClient {
-    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        let definitions = tool_definitions(self.allowed_tools.as_ref());
-        let message_request = MessageRequest {
+impl BridgeApiClient {
+    #[allow(clippy::too_many_lines)]
+    fn stream_inner(
+        &mut self,
+        request: &ApiRequest,
+        context: Option<&RunContext>,
+        enable_tools: bool,
+    ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        let definitions = if enable_tools {
+            self.cached_tools.clone()
+        } else {
+            Vec::new()
+        };
+        let mut message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
             messages: convert_messages(&request.messages),
-            system: (!request.system_prompt.is_empty()).then(|| {
-                SystemPrompt::Blocks(vec![SystemPromptBlock::text(
-                    request.system_prompt.join("\n\n"),
-                )
-                .with_cache_control(CacheControl::ephemeral())])
-            }),
+            system: SystemPrompt::from_sections(&request.system_prompt),
             tool_choice: (!definitions.is_empty()).then_some(ToolChoice::Auto),
             tools: (!definitions.is_empty()).then_some(definitions),
             stream: true,
             metadata: None,
         };
         self.runtime.block_on(async {
-            let mut stream = self
-                .client
-                .stream_message(&message_request)
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            let mut stream = match context {
+                Some(context) => {
+                    self.client
+                        .stream_message_with_context(&message_request, context)
+                        .await
+                }
+                None => self.client.stream_message(&message_request).await,
+            }
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
             let mut events = Vec::new();
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
@@ -429,16 +556,40 @@ impl ApiClient for BridgeApiClient {
                 return Ok(events);
             }
 
-            let response = self
-                .client
-                .send_message(&MessageRequest {
-                    stream: false,
-                    ..message_request.clone()
-                })
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            message_request.stream = false;
+            let response = match context {
+                Some(context) => {
+                    self.client
+                        .send_message_with_context(&message_request, context)
+                        .await
+                }
+                None => self.client.send_message(&message_request).await,
+            }
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
             Ok(Self::response_to_events(response))
         })
+    }
+}
+
+impl ApiClient for BridgeApiClient {
+    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        self.stream_inner(&request, None, true)
+    }
+
+    fn stream_with_context(
+        &mut self,
+        request: ApiRequest,
+        context: &RunContext,
+    ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        self.stream_inner(&request, Some(context), true)
+    }
+
+    fn stream_summary(
+        &mut self,
+        request: ApiRequest,
+        context: &RunContext,
+    ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        self.stream_inner(&request, Some(context), false)
     }
 }
 

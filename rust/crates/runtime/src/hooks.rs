@@ -166,10 +166,15 @@ impl HookRunner {
         child.stderr(std::process::Stdio::piped());
         child.env("HOOK_EVENT", event.as_str());
         child.env("HOOK_TOOL_NAME", tool_name);
-        child.env("HOOK_TOOL_INPUT", tool_input);
+        // Cap env-var copies to avoid OS env-size limits (32 KiB on Windows / E2BIG on Linux);
+        // full JSON payload is always streamed over stdin.
+        child.env("HOOK_TOOL_INPUT", bounded_env_slice(tool_input, 16 * 1024));
         child.env("HOOK_TOOL_IS_ERROR", if is_error { "1" } else { "0" });
         if let Some(tool_output) = tool_output {
-            child.env("HOOK_TOOL_OUTPUT", tool_output);
+            child.env(
+                "HOOK_TOOL_OUTPUT",
+                bounded_env_slice(tool_output, 16 * 1024),
+            );
         }
 
         match child.output_with_stdin(payload.as_bytes()) {
@@ -210,6 +215,17 @@ enum HookCommandOutcome {
     Allow { message: Option<String> },
     Deny { message: Option<String> },
     Warn { message: String },
+}
+
+fn bounded_env_slice(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }
 
 fn parse_tool_input(tool_input: &str) -> serde_json::Value {
@@ -283,11 +299,22 @@ impl CommandWithStdin {
 
     fn output_with_stdin(&mut self, stdin: &[u8]) -> std::io::Result<std::process::Output> {
         let mut child = self.command.spawn()?;
-        if let Some(mut child_stdin) = child.stdin.take() {
-            use std::io::Write;
-            child_stdin.write_all(stdin)?;
-        }
-        child.wait_with_output()
+        let child_stdin = child.stdin.take();
+        // Write stdin concurrently while draining stdout/stderr so large payloads
+        // cannot deadlock on full pipe buffers or abort on early child exit (BrokenPipe).
+        std::thread::scope(|scope| {
+            let writer = child_stdin.map(|mut pipe| {
+                scope.spawn(move || {
+                    use std::io::Write;
+                    let _ = pipe.write_all(stdin);
+                })
+            });
+            let output = child.wait_with_output();
+            if let Some(handle) = writer {
+                let _ = handle.join();
+            }
+            output
+        })
     }
 }
 

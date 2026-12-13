@@ -15,7 +15,7 @@ use crate::types::{MessageRequest, MessageResponse};
 
 const MAX_SESSIONS: usize = 128;
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
     endpoint: String,
     auth: AuthSource,
@@ -27,12 +27,15 @@ struct Entry {
     remote_session: String,
     /// 同一会话同时只允许一个在途请求，避免交错写入网关。
     writer: AsyncMutex<()>,
+    /// 最近一次访问序号，用于满容时淘汰最久未用的空闲会话。
+    last_used: AtomicU64,
 }
 
 type Registry = HashMap<Key, Arc<Entry>>;
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 static NAMESPACE: OnceLock<String> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static ACCESS_TICK: AtomicU64 = AtomicU64::new(1);
 
 fn fail(message: &str) -> ApiError {
     ApiError::Gateway(message.to_string())
@@ -67,7 +70,8 @@ fn is_context_window_exhausted(message: &str) -> bool {
         "exceeds the maximum number of tokens",
         "too many tokens",
     ];
-    MARKERS.iter().any(|marker| message.contains(marker))
+    let lower = message.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 /// 网关重启或线程过期后，旧线程已无法继续；重建线程并重放历史即可恢复。
@@ -81,7 +85,8 @@ fn is_remote_session_lost(message: &str) -> bool {
         "thread has expired",
         "session has expired",
     ];
-    MARKERS.iter().any(|marker| message.contains(marker))
+    let lower = message.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 /// 这些失败意味着远端线程状态已不可信：下次请求必须换新线程，不能续用。
@@ -106,13 +111,24 @@ fn session_state(client: &AnthropicClient, session: &str) -> Result<Arc<Entry>, 
         .get_or_init(Mutex::default)
         .lock()
         .map_err(|_| fail("continuity registry unavailable"))?;
+    let now = ACCESS_TICK.fetch_add(1, Ordering::Relaxed);
     if let Some(state) = registry.get(&key) {
+        state.last_used.store(now, Ordering::Relaxed);
         return Ok(Arc::clone(state));
     }
     if registry.len() >= MAX_SESSIONS {
-        return Err(fail(
-            "process continuity registry full; restart Toy and create a new session",
-        ));
+        let evict_key = registry
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(entry) == 1 && entry.writer.try_lock().is_ok())
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+            .map(|(k, _)| k.clone());
+        if let Some(evict_key) = evict_key {
+            registry.remove(&evict_key);
+        } else {
+            return Err(fail(
+                "process continuity registry full; restart Toy and create a new session",
+            ));
+        }
     }
     let namespace = NAMESPACE.get_or_init(|| {
         let nanos = SystemTime::now()
@@ -125,6 +141,7 @@ fn session_state(client: &AnthropicClient, session: &str) -> Result<Arc<Entry>, 
     let state = Arc::new(Entry {
         remote_session: format!("toy-{namespace}-{sequence:x}"),
         writer: AsyncMutex::new(()),
+        last_used: AtomicU64::new(now),
     });
     registry.insert(key, Arc::clone(&state));
     Ok(state)
@@ -184,5 +201,16 @@ mod tests {
         assert!(!needs_fresh_thread(
             "anthropic api returned 400: invalid tool schema"
         ));
+    }
+
+    #[test]
+    fn registry_evicts_idle_sessions_past_capacity() {
+        let client = super::AnthropicClient::new("evict-test")
+            .with_base_url("http://127.0.0.1:9/evict-test");
+        for index in 0..(super::MAX_SESSIONS + 20) {
+            let entry = super::session_state(&client, &format!("evict-session-{index}"))
+                .expect("idle sessions should be evicted past MAX_SESSIONS");
+            assert_ne!(entry.remote_session, "");
+        }
     }
 }

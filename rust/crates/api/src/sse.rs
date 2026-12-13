@@ -1,15 +1,19 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use crate::error::ApiError;
 use crate::types::StreamEvent;
 
 const COMPACT_THRESHOLD_BYTES: usize = 4096;
+const MAX_SSE_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RETAINED_BUFFER_CAPACITY: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
 pub struct SseParser {
     buffer: Vec<u8>,
     cursor: usize,
+    scan_pos: usize,
 }
 
 impl SseParser {
@@ -19,9 +23,8 @@ impl SseParser {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<StreamEvent>, ApiError> {
-        self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
-
+        self.append_chunk(chunk)?;
         while let Some(range) = self.next_frame_range() {
             let frame = String::from_utf8_lossy(&self.buffer[range]);
             if let Some(event) = parse_frame(&frame)? {
@@ -29,14 +32,28 @@ impl SseParser {
             }
         }
         self.compact_buffer();
-
         Ok(events)
+    }
+
+    pub(crate) fn push_into(
+        &mut self,
+        chunk: &[u8],
+        out: &mut VecDeque<StreamEvent>,
+    ) -> Result<(), ApiError> {
+        self.append_chunk(chunk)?;
+        while let Some(range) = self.next_frame_range() {
+            let frame = String::from_utf8_lossy(&self.buffer[range]);
+            if let Some(event) = parse_frame(&frame)? {
+                out.push_back(event);
+            }
+        }
+        self.compact_buffer();
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Result<Vec<StreamEvent>, ApiError> {
         if self.cursor >= self.buffer.len() {
-            self.buffer.clear();
-            self.cursor = 0;
+            self.reset_buffer();
             return Ok(Vec::new());
         }
 
@@ -44,8 +61,7 @@ impl SseParser {
             let frame = String::from_utf8_lossy(&self.buffer[self.cursor..]);
             parse_frame(&frame)
         };
-        self.buffer.clear();
-        self.cursor = 0;
+        self.reset_buffer();
 
         match result? {
             Some(event) => Ok(vec![event]),
@@ -56,20 +72,47 @@ impl SseParser {
     /// 按帧提取 `data:` 负载，用于非 Anthropic 协议（如 OpenAI）的流式响应。
     pub fn push_frames(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buffer.extend_from_slice(chunk);
+        self.scan_pos = self.scan_pos.saturating_sub(3).max(self.cursor);
         self.drain_frames()
+    }
+
+    pub(crate) fn push_frames_with(
+        &mut self,
+        chunk: &[u8],
+        mut on_payload: impl FnMut(&str) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        self.append_chunk(chunk)?;
+        while let Some(range) = self.next_frame_range() {
+            let frame = String::from_utf8_lossy(&self.buffer[range]);
+            if let Some(payload) = data_payload(&frame) {
+                on_payload(&payload)?;
+            }
+        }
+        self.compact_buffer();
+        Ok(())
     }
 
     /// 取出缓冲区里剩余的不完整帧（流结束时调用）。
     pub fn take_remaining_frames(&mut self) -> Vec<String> {
         if self.cursor >= self.buffer.len() {
-            self.buffer.clear();
-            self.cursor = 0;
+            self.reset_buffer();
             return Vec::new();
         }
         let payload = data_payload(&String::from_utf8_lossy(&self.buffer[self.cursor..]));
-        self.buffer.clear();
-        self.cursor = 0;
+        self.reset_buffer();
         payload.into_iter().collect()
+    }
+
+    fn append_chunk(&mut self, chunk: &[u8]) -> Result<(), ApiError> {
+        let buffered = self.buffer.len().saturating_sub(self.cursor);
+        if buffered.saturating_add(chunk.len()) > MAX_SSE_FRAME_BYTES {
+            self.reset_buffer();
+            return Err(ApiError::InvalidSseFrame("sse frame exceeds maximum size"));
+        }
+        self.buffer.extend_from_slice(chunk);
+        // Back up by 3 bytes so a `\r\n\r\n` separator split across chunks is found.
+        self.scan_pos = self.scan_pos.saturating_sub(3).max(self.cursor);
+        Ok(())
     }
 
     fn drain_frames(&mut self) -> Vec<String> {
@@ -85,20 +128,38 @@ impl SseParser {
     }
 
     fn next_frame_range(&mut self) -> Option<Range<usize>> {
-        let remaining = &self.buffer[self.cursor..];
-        let (position, separator_len) = find_frame_separator(remaining)?;
-        let start = self.cursor;
-        let end = start + position;
-        self.cursor = end + separator_len;
-        Some(start..end)
+        let scan_start = self.scan_pos.max(self.cursor);
+        if scan_start >= self.buffer.len() {
+            return None;
+        }
+        let slice = &self.buffer[scan_start..];
+        if let Some((offset, separator_len)) = find_frame_separator(slice) {
+            let start = self.cursor;
+            let end = scan_start + offset;
+            self.cursor = end + separator_len;
+            self.scan_pos = self.cursor;
+            Some(start..end)
+        } else {
+            self.scan_pos = self.buffer.len();
+            None
+        }
+    }
+
+    fn reset_buffer(&mut self) {
+        self.buffer.clear();
+        if self.buffer.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
+            self.buffer.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
+        }
+        self.cursor = 0;
+        self.scan_pos = 0;
     }
 
     fn compact_buffer(&mut self) {
         if self.cursor >= self.buffer.len() {
-            self.buffer.clear();
-            self.cursor = 0;
+            self.reset_buffer();
         } else if self.cursor >= COMPACT_THRESHOLD_BYTES && self.cursor * 2 >= self.buffer.len() {
             self.buffer.drain(..self.cursor);
+            self.scan_pos = self.scan_pos.saturating_sub(self.cursor);
             self.cursor = 0;
         }
     }
@@ -353,5 +414,30 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn parses_crlf_separator_split_byte_by_byte() {
+        let mut parser = SseParser::new();
+        let payload = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Split\"}}\r\n\r\n";
+        let mut events = Vec::new();
+        for byte in payload.as_bytes() {
+            events.extend(parser.push(&[*byte]).expect("byte chunk"));
+        }
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unterminated_oversized_frame() {
+        let mut parser = SseParser::new();
+        let chunk = vec![b'a'; 1024 * 1024];
+        let mut rejected = false;
+        for _ in 0..40 {
+            if parser.push(&chunk).is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "oversized frame must be rejected instead of OOM");
     }
 }

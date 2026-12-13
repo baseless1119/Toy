@@ -19,7 +19,7 @@
 ## 3. 重要注意事项
 
 1. **同一应用不要多处同时跑长连接**。飞书会把同一条事件随机投递给其中一个连接；若本地端仍在运行 `feishu-bridge`，请先停掉它，否则 Linux 端可能收不到消息。
-2. `allow_open_ids` 为空表示不限制发送者。首次联调拿到你的 open_id 后，建议填入做白名单，避免他人调用。
+2. `allow_open_ids` **必须是非空白名单**（空列表或含空白项会在启动时被拒绝，不再允许所有人调用）；同时必须确认仅信任白名单中的发送者，并显式将 `allow_danger_full_access` 设为 `true`（飞书桥接工具具备本机完整读写与命令执行权限，并非沙箱），否则桥接会拒绝启动。
 3. `project_root` 是 agent 执行任务的工作目录，安装脚本会按 `PROJECT_ROOT` 自动替换。
 
 ## 4. 前置条件
@@ -33,7 +33,7 @@
 ```bash
 git clone https://github.com/baseless1119/Toy.git ~/claw-code
 cd ~/claw-code/deploy
-cp feishu.example.json feishu.json   # 填写 app_id / app_secret
+cp feishu.example.json feishu.json   # 填写 app_id / app_secret / allow_open_ids 并确认 allow_danger_full_access
 cp gui.example.json gui.json         # 填写 base_url / token / model
 bash install_ubuntu.sh
 ```
@@ -100,7 +100,7 @@ sudo systemctl enable --now feishu-bridge
 1. 启动后查看日志：`journalctl -u feishu-bridge -f`（或前台运行时的输出）
 2. 在飞书里给机器人发一条消息，日志应出现 `收到消息 chat=... open_id=...`
 3. 机器人会先回一条占位消息，随后持续更新进度，最终给出结果
-4. 如需白名单：把日志里的 `open_id` 填入 `~/.toy/feishu.json` 的 `allow_open_ids`，重启服务
+4. 如需增删白名单成员：在飞书开放平台或日志中确认其 `open_id`，更新 `~/.toy/feishu.json` 的 `allow_open_ids` 后重启服务
 
 ## 9. 配置字段说明
 
@@ -109,7 +109,8 @@ sudo systemctl enable --now feishu-bridge
 | 字段 | 说明 |
 | --- | --- |
 | `app_id` / `app_secret` | 飞书应用凭据 |
-| `allow_open_ids` | 允许使用的发送者 open_id 列表，空表示不限制 |
+| `allow_open_ids` | 必填，非空发送者 `open_id` 白名单；为空或含首尾空格时启动报错 |
+| `allow_danger_full_access` | 必填，显式设为 `true` 确认授予白名单用户本机完整工具权限（默认 `false` 拒绝启动） |
 | `project_root` | agent 执行任务的工作目录 |
 
 `~/.toy/gui.json`（只列桥接用到的字段）

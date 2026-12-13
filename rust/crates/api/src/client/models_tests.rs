@@ -231,3 +231,43 @@ async fn stalled_endpoint_has_a_bounded_lookup() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn probe_model_limits_distinguishes_auth_error_and_unsupported_models_route() {
+    let (base_auth, server_auth) = server(vec![
+        response("401 Unauthorized", r#"{"error":"invalid token"}"#),
+        response("401 Unauthorized", r#"{"error":"invalid token"}"#),
+    ])
+    .await;
+    let client_auth = AnthropicClient::new("bad-token")
+        .with_base_url(base_auth)
+        .with_no_proxy(true)
+        .unwrap();
+    let auth_result = client_auth.probe_model_limits("selected").await;
+    assert!(matches!(
+        auth_result,
+        Err(crate::error::ApiError::Api { status, .. }) if status.as_u16() == 401
+    ));
+    assert_eq!(server_auth.await.unwrap().len(), 2);
+
+    let (base_404, server_404) = server(vec![
+        response("404 Not Found", r#"{"error":"not found"}"#),
+        response("404 Not Found", r#"{"error":"not found"}"#),
+    ])
+    .await;
+    let client_404 = AnthropicClient::new("fixture")
+        .with_base_url(base_404)
+        .with_no_proxy(true)
+        .unwrap();
+    assert_eq!(
+        client_404.probe_model_limits("selected").await.unwrap(),
+        super::ModelProbe::UnsupportedEndpoint(404)
+    );
+    assert_eq!(server_404.await.unwrap().len(), 2);
+
+    let invalid = AnthropicClient::new("fixture")
+        .with_base_url("not-a-url")
+        .with_no_proxy(true)
+        .unwrap();
+    assert!(invalid.probe_model_limits("selected").await.is_err());
+}

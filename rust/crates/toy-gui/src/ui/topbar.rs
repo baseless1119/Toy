@@ -29,7 +29,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                         )
                 };
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0).color(t.accent));
+                    crate::ui::activity_indicator(ui, 12.0, t.accent);
                     let text = fit_text(
                         ui,
                         &status,
@@ -58,12 +58,20 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                         });
                 });
             }
-            if let Some(error) = app.error.clone() {
+            let mut clear_error = false;
+            let mut clear_warning = false;
+            if let Some(error) = app.error.as_deref() {
                 ui.add_space(7.0);
-                banner(ui, &t, &error, true, || app.error = None);
-            } else if let Some(warning) = app.font_warning.clone() {
+                banner(ui, &t, error, true, || clear_error = true);
+            } else if let Some(warning) = app.font_warning.as_deref() {
                 ui.add_space(7.0);
-                banner(ui, &t, &warning, false, || app.font_warning = None);
+                banner(ui, &t, warning, false, || clear_warning = true);
+            }
+            if clear_error {
+                app.error = None;
+            }
+            if clear_warning {
+                app.font_warning = None;
             }
         });
 }

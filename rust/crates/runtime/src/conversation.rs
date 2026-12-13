@@ -1533,7 +1533,11 @@ where
             return 0;
         }
         let window = self.context_window;
-        let system_tokens = estimate_text_tokens(&self.system_prompt.join("\n\n"));
+        let system_tokens = self
+            .system_prompt
+            .iter()
+            .map(|section| estimate_text_tokens(section))
+            .sum::<usize>();
         let session_tokens = estimate_session_tokens(&self.session);
         let tool_reserve = if self.tool_definition_tokens > 0 {
             self.tool_definition_tokens
@@ -1561,16 +1565,17 @@ where
             ..CompactionConfig::default()
         };
         let result = self.compact_with_best_summary(config, context);
-        if result.removed_message_count > 0 {
+        let removed = result.removed_message_count;
+        if removed > 0 {
             self.session_tree
-                .append_compaction(&result.compacted_session, result.removed_message_count);
-            self.session = result.compacted_session.clone();
+                .append_compaction(&result.compacted_session, removed);
+            self.session = result.compacted_session;
             self.notify_tree_checkpoint();
         }
         sink(AgentEvent::CompactionEnd {
-            removed_message_count: result.removed_message_count,
+            removed_message_count: removed,
         });
-        result.removed_message_count
+        removed
     }
 
     /// 上游返回上下文超窗错误后的反应式恢复：优先收紧保留预算压缩早期历史；

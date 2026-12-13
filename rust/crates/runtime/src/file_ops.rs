@@ -129,12 +129,26 @@ pub struct GrepSearchOutput {
     pub applied_offset: Option<usize>,
 }
 
+const IGNORED_SEARCH_DIRS: &[&str] = &[".git", "target", "node_modules", ".toy"];
+const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8192;
+
 pub fn read_file(
     path: &str,
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> io::Result<ReadFileOutput> {
-    let absolute_path = normalize_path(path)?;
+    let cwd = std::env::current_dir()?;
+    read_file_in(&cwd, path, offset, limit)
+}
+
+pub fn read_file_in(
+    cwd: &Path,
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> io::Result<ReadFileOutput> {
+    let absolute_path = normalize_path_in(cwd, path)?;
     let mut reader = BufReader::new(fs::File::open(&absolute_path)?);
     let start = offset.unwrap_or(0);
     let limit = limit.unwrap_or(usize::MAX);
@@ -176,7 +190,12 @@ pub fn read_file(
 }
 
 pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
-    let absolute_path = normalize_path_allow_missing(path)?;
+    let cwd = std::env::current_dir()?;
+    write_file_in(&cwd, path, content)
+}
+
+pub fn write_file_in(cwd: &Path, path: &str, content: &str) -> io::Result<WriteFileOutput> {
+    let absolute_path = normalize_path_allow_missing_in(cwd, path);
     let original_file = fs::read_to_string(&absolute_path).ok();
     if let Some(parent) = absolute_path.parent() {
         fs::create_dir_all(parent)?;
@@ -203,7 +222,18 @@ pub fn edit_file(
     new_string: &str,
     replace_all: bool,
 ) -> io::Result<EditFileOutput> {
-    let absolute_path = normalize_path(path)?;
+    let cwd = std::env::current_dir()?;
+    edit_file_in(&cwd, path, old_string, new_string, replace_all)
+}
+
+pub fn edit_file_in(
+    cwd: &Path,
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> io::Result<EditFileOutput> {
+    let absolute_path = normalize_path_in(cwd, path)?;
     let original_file = fs::read_to_string(&absolute_path)?;
     if old_string.is_empty() {
         return Err(io::Error::new(
@@ -217,24 +247,39 @@ pub fn edit_file(
             "old_string and new_string must differ",
         ));
     }
-    if !original_file.contains(old_string) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "old_string not found in file",
-        ));
-    }
-
-    if !replace_all && original_file.matches(old_string).take(2).count() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "old_string matches multiple locations; provide more context or use replace_all",
-        ));
-    }
 
     let updated = if replace_all {
+        if !original_file.contains(old_string) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "old_string not found in file",
+            ));
+        }
         original_file.replace(old_string, new_string)
     } else {
-        original_file.replacen(old_string, new_string, 1)
+        let mut matches = original_file.match_indices(old_string);
+        let Some((pos, _)) = matches.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "old_string not found in file",
+            ));
+        };
+        if matches.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "old_string matches multiple locations; provide more context or use replace_all",
+            ));
+        }
+        let mut result = String::with_capacity(
+            original_file
+                .len()
+                .saturating_sub(old_string.len())
+                .saturating_add(new_string.len()),
+        );
+        result.push_str(&original_file[..pos]);
+        result.push_str(new_string);
+        result.push_str(&original_file[pos + old_string.len()..]);
+        result
     };
     fs::write(&absolute_path, &updated)?;
 
@@ -242,30 +287,60 @@ pub fn edit_file(
         file_path: absolute_path.to_string_lossy().into_owned(),
         old_string: old_string.to_owned(),
         new_string: new_string.to_owned(),
-        original_file: original_file.clone(),
         structured_patch: make_patch(&original_file, &updated),
+        original_file,
         user_modified: false,
         replace_all,
         git_diff: None,
     })
 }
 
+fn path_mentions_ignored_dir(text: &str) -> bool {
+    IGNORED_SEARCH_DIRS.iter().any(|dir| text.contains(dir))
+}
+
+fn is_ignored_dir_component(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| IGNORED_SEARCH_DIRS.contains(&s))
+}
+
+fn path_has_ignored_ancestor(path: &Path, base: &Path) -> bool {
+    let relative = path.strip_prefix(base).unwrap_or(path);
+    relative
+        .components()
+        .any(|component| is_ignored_dir_component(component.as_os_str()))
+}
+
 pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
+    let cwd = std::env::current_dir()?;
+    glob_search_in(&cwd, pattern, path)
+}
+
+pub fn glob_search_in(
+    cwd: &Path,
+    pattern: &str,
+    path: Option<&str>,
+) -> io::Result<GlobSearchOutput> {
     let started = Instant::now();
-    let base_dir = path
-        .map(normalize_path)
-        .transpose()?
-        .unwrap_or(std::env::current_dir()?);
+    let base_dir = match path {
+        Some(path) => normalize_path_in(cwd, path)?,
+        None => cwd.to_path_buf(),
+    };
     let search_pattern = if Path::new(pattern).is_absolute() {
         pattern.to_owned()
     } else {
         base_dir.join(pattern).to_string_lossy().into_owned()
     };
+    let allow_ignored =
+        path_mentions_ignored_dir(pattern) || path.is_some_and(path_mentions_ignored_dir);
 
     let mut matches = Vec::new();
     let entries = glob::glob(&search_pattern)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     for entry in entries.flatten() {
+        if !allow_ignored && path_has_ignored_ancestor(&entry, &base_dir) {
+            continue;
+        }
         if entry.is_file() {
             matches.push(entry);
         }
@@ -293,14 +368,38 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
     })
 }
 
-#[allow(clippy::too_many_lines)]
 pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
-    let base_path = input
-        .path
-        .as_deref()
-        .map(normalize_path)
-        .transpose()?
-        .unwrap_or(std::env::current_dir()?);
+    let cwd = std::env::current_dir()?;
+    grep_search_in(&cwd, input)
+}
+
+fn read_text_file_for_grep(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_GREP_FILE_BYTES {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = [0_u8; BINARY_SNIFF_BYTES];
+    let head_len = file.read(&mut head).ok()?;
+    if head[..head_len].contains(&0) {
+        return None;
+    }
+    let cap = usize::try_from(metadata.len()).unwrap_or(head_len);
+    let mut bytes = Vec::with_capacity(cap.max(head_len));
+    bytes.extend_from_slice(&head[..head_len]);
+    if (head_len as u64) < metadata.len() {
+        file.read_to_end(&mut bytes).ok()?;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn grep_search_in(cwd: &Path, input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
+    let base_path = match input.path.as_deref() {
+        Some(path) => normalize_path_in(cwd, path)?,
+        None => cwd.to_path_buf(),
+    };
 
     let regex = RegexBuilder::new(&input.pattern)
         .case_insensitive(input.case_insensitive.unwrap_or(false))
@@ -331,13 +430,32 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             .saturating_add(explicit_limit)
             .saturating_add(1)
     });
+    let stop_after_lines = (output_mode == "content" && explicit_limit > 0).then(|| {
+        offset_value
+            .saturating_add(explicit_limit)
+            .saturating_add(1)
+    });
 
     let before_ctx = input.before.unwrap_or(context);
     let after_ctx = input.after.unwrap_or(context);
     let show_line_numbers = input.line_numbers.unwrap_or(true);
+    let allow_ignored = input.path.as_deref().is_some_and(path_mentions_ignored_dir)
+        || input.glob.as_deref().is_some_and(path_mentions_ignored_dir);
 
     let single_file = base_path.is_file();
-    let mut walker = (!single_file).then(|| WalkDir::new(&base_path).into_iter());
+    let mut walker = (!single_file).then(|| {
+        WalkDir::new(&base_path)
+            .into_iter()
+            .filter_entry(move |entry| {
+                if allow_ignored || entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_dir() && is_ignored_dir_component(entry.file_name()) {
+                    return false;
+                }
+                true
+            })
+    });
     let mut single_done = false;
 
     loop {
@@ -351,7 +469,9 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             let Some(next_entry) = walker.as_mut().and_then(Iterator::next) else {
                 break;
             };
-            let entry = next_entry.map_err(|error| io::Error::other(error.to_string()))?;
+            let Ok(entry) = next_entry else {
+                continue;
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -362,7 +482,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             continue;
         }
 
-        let Ok(file_contents) = fs::read_to_string(&file_path) else {
+        let Some(file_contents) = read_text_file_for_grep(&file_path) else {
             continue;
         };
 
@@ -388,6 +508,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         if output_mode == "content" && before_ctx == 0 && after_ctx == 0 {
             let mut file_matched = false;
             let mut path_display: Option<String> = None;
+            let mut hit_line_cap = false;
             for (index, line) in file_contents.lines().enumerate() {
                 if regex.is_match(line) {
                     total_matches += 1;
@@ -399,12 +520,23 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
                     } else {
                         content_lines.push(format!("{display}:{line}"));
                     }
+                    if stop_after_lines.is_some_and(|limit| content_lines.len() >= limit) {
+                        hit_line_cap = true;
+                        break;
+                    }
                 }
             }
             if file_matched {
                 filenames
                     .push(path_display.unwrap_or_else(|| file_path.to_string_lossy().into_owned()));
             }
+            if hit_line_cap {
+                break;
+            }
+            continue;
+        }
+
+        if !regex.is_match(&file_contents) {
             continue;
         }
 
@@ -422,9 +554,13 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         }
 
         let display = file_path.to_string_lossy().into_owned();
+        let mut hit_line_cap = false;
         if output_mode == "content" {
+            let mut last_emitted: Option<usize> = None;
             for index in matched_lines {
-                let start = index.saturating_sub(before_ctx);
+                let start = index
+                    .saturating_sub(before_ctx)
+                    .max(last_emitted.map_or(0, |last| last + 1));
                 let end = (index + after_ctx + 1).min(lines.len());
                 for (current, line) in lines.iter().enumerate().take(end).skip(start) {
                     if show_line_numbers {
@@ -432,10 +568,21 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
                     } else {
                         content_lines.push(format!("{display}:{line}"));
                     }
+                    last_emitted = Some(current);
+                    if stop_after_lines.is_some_and(|limit| content_lines.len() >= limit) {
+                        hit_line_cap = true;
+                        break;
+                    }
+                }
+                if hit_line_cap {
+                    break;
                 }
             }
         }
         filenames.push(display);
+        if hit_line_cap {
+            break;
+        }
     }
 
     let (filenames, applied_limit, applied_offset) =
@@ -512,45 +659,81 @@ fn apply_limit<T>(
 }
 
 fn make_patch(original: &str, updated: &str) -> Vec<StructuredPatchHunk> {
-    let mut lines = Vec::new();
-    let mut old_lines = 0usize;
-    for line in original.lines() {
-        lines.push(format!("-{line}"));
-        old_lines += 1;
+    const CONTEXT_LINES: usize = 3;
+    let old_all: Vec<&str> = original.lines().collect();
+    let new_all: Vec<&str> = updated.lines().collect();
+
+    let mut prefix = 0usize;
+    let min_len = old_all.len().min(new_all.len());
+    while prefix < min_len && old_all[prefix] == new_all[prefix] {
+        prefix += 1;
     }
-    let mut new_lines = 0usize;
-    for line in updated.lines() {
+
+    if prefix == old_all.len() && prefix == new_all.len() {
+        return Vec::new();
+    }
+
+    let mut suffix = 0usize;
+    let max_suffix = min_len.saturating_sub(prefix);
+    while suffix < max_suffix
+        && old_all[old_all.len() - 1 - suffix] == new_all[new_all.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let ctx_before = prefix.min(CONTEXT_LINES);
+    let ctx_after = suffix.min(CONTEXT_LINES);
+    let hunk_old_start = prefix - ctx_before;
+    let hunk_old_end = old_all.len() - suffix + ctx_after;
+    let hunk_new_start = prefix - ctx_before;
+    let hunk_new_end = new_all.len() - suffix + ctx_after;
+
+    let mut lines = Vec::with_capacity(
+        ctx_before
+            + ctx_after
+            + (old_all.len() - suffix - prefix)
+            + (new_all.len() - suffix - prefix),
+    );
+    for line in &old_all[hunk_old_start..prefix] {
+        lines.push(format!(" {line}"));
+    }
+    for line in &old_all[prefix..old_all.len() - suffix] {
+        lines.push(format!("-{line}"));
+    }
+    for line in &new_all[prefix..new_all.len() - suffix] {
         lines.push(format!("+{line}"));
-        new_lines += 1;
+    }
+    for line in &old_all[old_all.len() - suffix..hunk_old_end] {
+        lines.push(format!(" {line}"));
     }
 
     vec![StructuredPatchHunk {
-        old_start: 1,
-        old_lines,
-        new_start: 1,
-        new_lines,
+        old_start: hunk_old_start + 1,
+        old_lines: hunk_old_end - hunk_old_start,
+        new_start: hunk_new_start + 1,
+        new_lines: hunk_new_end - hunk_new_start,
         lines,
     }]
 }
 
-fn normalize_path(path: &str) -> io::Result<PathBuf> {
+fn normalize_path_in(cwd: &Path, path: &str) -> io::Result<PathBuf> {
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        std::env::current_dir()?.join(path)
+        cwd.join(path)
     };
     candidate.canonicalize()
 }
 
-fn normalize_path_allow_missing(path: &str) -> io::Result<PathBuf> {
+fn normalize_path_allow_missing_in(cwd: &Path, path: &str) -> PathBuf {
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        std::env::current_dir()?.join(path)
+        cwd.join(path)
     };
 
     if let Ok(canonical) = candidate.canonicalize() {
-        return Ok(canonical);
+        return canonical;
     }
 
     if let Some(parent) = candidate.parent() {
@@ -558,11 +741,11 @@ fn normalize_path_allow_missing(path: &str) -> io::Result<PathBuf> {
             .canonicalize()
             .unwrap_or_else(|_| parent.to_path_buf());
         if let Some(name) = candidate.file_name() {
-            return Ok(canonical_parent.join(name));
+            return canonical_parent.join(name);
         }
     }
 
-    Ok(candidate)
+    candidate
 }
 
 #[cfg(test)]
@@ -720,5 +903,62 @@ mod tests {
         })
         .expect("grep should succeed");
         assert!(grep_output.content.unwrap_or_default().contains("hello"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_skips_ignored_dirs_and_binary_files_and_patch_is_minimal() {
+        let dir = temp_path("search-prune");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join(".git").join("hidden.rs"), "needle\n").unwrap();
+        fs::write(dir.join("target").join("build.rs"), "needle\n").unwrap();
+        fs::write(dir.join("src").join("bin.dat"), b"needle\0binary\n").unwrap();
+        fs::write(dir.join("src").join("keep.rs"), "line1\nneedle\nline3\n").unwrap();
+
+        let globbed = super::glob_search_in(&dir, "**/*.rs", None).unwrap();
+        assert_eq!(globbed.num_files, 1);
+        assert!(globbed.filenames[0].ends_with("keep.rs"));
+
+        let grepped = super::grep_search_in(
+            &dir,
+            &GrepSearchInput {
+                pattern: String::from("needle"),
+                path: None,
+                glob: None,
+                output_mode: Some(String::from("files_with_matches")),
+                before: None,
+                after: None,
+                context_short: None,
+                context: None,
+                line_numbers: None,
+                case_insensitive: None,
+                file_type: None,
+                head_limit: None,
+                offset: None,
+                multiline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(grepped.num_files, 1);
+        assert!(grepped.filenames[0].ends_with("keep.rs"));
+
+        let long_before = (1..=50)
+            .map(|n| format!("row-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_after = long_before.replace("row-25", "row-25-edited");
+        let hunks = super::make_patch(&long_before, &long_after);
+        assert_eq!(hunks.len(), 1);
+        assert!(
+            hunks[0].lines.len() <= 10,
+            "minimal patch should only include changed lines plus context, got {}",
+            hunks[0].lines.len()
+        );
+        assert!(hunks[0].lines.iter().any(|l| l == "-row-25"));
+        assert!(hunks[0].lines.iter().any(|l| l == "+row-25-edited"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

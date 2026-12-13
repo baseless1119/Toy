@@ -26,6 +26,44 @@ pub enum SystemPrompt {
     Blocks(Vec<SystemPromptBlock>),
 }
 
+impl SystemPrompt {
+    /// Split system prompt sections at `SYSTEM_PROMPT_DYNAMIC_BOUNDARY` so the
+    /// static prefix is marked with `CacheControl::ephemeral()` while volatile
+    /// per-turn context (such as `git status`/`git diff`) sits in a separate
+    /// uncached block, and the sentinel marker is never sent to the model.
+    #[must_use]
+    pub fn from_sections(sections: &[String]) -> Option<Self> {
+        let mut static_parts: Vec<&str> = Vec::new();
+        let mut dynamic_parts: Vec<&str> = Vec::new();
+        let mut past_boundary = false;
+        for section in sections {
+            if section == runtime::SYSTEM_PROMPT_DYNAMIC_BOUNDARY {
+                past_boundary = true;
+                continue;
+            }
+            if section.trim().is_empty() {
+                continue;
+            }
+            if past_boundary {
+                dynamic_parts.push(section.as_str());
+            } else {
+                static_parts.push(section.as_str());
+            }
+        }
+        let mut blocks = Vec::new();
+        if !static_parts.is_empty() {
+            blocks.push(
+                SystemPromptBlock::text(static_parts.join("\n\n"))
+                    .with_cache_control(CacheControl::ephemeral()),
+            );
+        }
+        if !dynamic_parts.is_empty() {
+            blocks.push(SystemPromptBlock::text(dynamic_parts.join("\n\n")));
+        }
+        (!blocks.is_empty()).then_some(Self::Blocks(blocks))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemPromptBlock {
     #[serde(rename = "type")]

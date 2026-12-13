@@ -12,7 +12,7 @@ Toy 是一个自用的跨平台 Agent 工具：Rust 实现，包含桌面 GUI（
 - **自动验证**：修改文件后自动执行验证命令，失败反馈给模型并重试
 - **会话持久化**：按项目保存权威树 `<项目>/.toy/sessions/<id>.tree.json`，`<id>.json` 为兼容导出；CLI/GUI 共享无损恢复与上下文编辑
 - **GUI 接口网络设置**：可保存 CA 证书路径及此接口直连开关，随自定义服务预设切换；配置后可直接启动 EXE，详见 [证书与直连设置](docs/GUI_NETWORK_SETTINGS.md)
-- **协议接入**：默认 Anthropic Messages（`/v1/messages` + SSE），支持 OpenAI Chat Completions；实验性 Codex App Server 网关（`/v1/turn`）支持新远端会话携带历史文本，GUI 编辑提问创建新分支；不是原生线程恢复／fork，不就地同步压缩，详见 [分支接续边界](docs/CODEX_BRANCH_CONTEXT.md) 和 [使用说明](docs/USAGE.md)
+- **协议接入**：默认 Anthropic Messages（`/v1/messages` + SSE），支持 OpenAI Chat Completions；实验性 Codex App Server 网关（`/v2/context` 与 `/v2/turn`）支持新远端会话携带历史文本，GUI 编辑提问创建新分支；不是原生线程恢复／fork，不就地同步压缩，详见 [分支接续边界](docs/CODEX_BRANCH_CONTEXT.md) 和 [使用说明](docs/USAGE.md)
 
 ## 快速开始
 
@@ -50,9 +50,11 @@ cargo build --release -p toy-cli -p toy-gui
 rust/
 ├── Cargo.toml              # Workspace 根
 └── crates/
-    ├── api/                # Messages 协议客户端 + SSE 流式解析
+    ├── agent/              # 轻量对话封装与模型引导辅助
+    ├── api/                # Messages / OpenAI / Codex 协议客户端 + SSE 流式解析
     ├── commands/           # 斜杠命令注册表
     ├── compat-harness/     # 上游 manifest 提取工具
+    ├── feishu-bridge/      # 飞书长连接机器人桥接
     ├── runtime/            # Agent 循环、配置、会话、权限、提示词
     ├── tools/              # 内置工具实现
     ├── toy-cli/            # CLI 二进制（toy）

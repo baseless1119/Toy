@@ -213,21 +213,14 @@ impl RenderState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct TerminalRenderer {
-    syntax_theme: Theme,
     color_theme: ColorTheme,
 }
 
-impl Default for TerminalRenderer {
-    fn default() -> Self {
-        let syntax_theme =
-            themes::get("dracula").expect("built-in Dracula theme remains available");
-        Self {
-            syntax_theme,
-            color_theme: ColorTheme::default(),
-        }
-    }
+fn shared_syntax_theme() -> &'static Theme {
+    static THEME: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+    THEME.get_or_init(|| themes::get("dracula").expect("built-in Dracula theme remains available"))
 }
 
 impl TerminalRenderer {
@@ -243,7 +236,7 @@ impl TerminalRenderer {
 
     #[must_use]
     pub fn render_markdown(&self, markdown: &str) -> String {
-        let mut output = String::new();
+        let mut output = String::with_capacity(markdown.len());
         let mut state = RenderState::default();
         let mut code_language = String::new();
         let mut code_buffer = String::new();
@@ -260,7 +253,9 @@ impl TerminalRenderer {
             );
         }
 
-        output.trim_end().to_string()
+        let trimmed_len = output.trim_end().len();
+        output.truncate(trimmed_len);
+        output
     }
 
     #[must_use]
@@ -560,11 +555,12 @@ impl TerminalRenderer {
 
     #[must_use]
     pub fn highlight_code(&self, code: &str, language: &str) -> String {
+        let _ = &self.color_theme;
         // Resolve only the declared fence language; unknown languages stay
         // plain text rather than guessing from untrusted model output.
         let formatter = Terminal::new(
             Language::guess(Some(language), ""),
-            Some(self.syntax_theme.clone()),
+            Some(shared_syntax_theme().clone()),
             Background::Inherit,
             None,
             None,
@@ -589,20 +585,25 @@ impl TerminalRenderer {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MarkdownStreamState {
     pending: String,
+    scan_offset: usize,
+    in_fence: bool,
 }
 
 impl MarkdownStreamState {
     #[must_use]
     pub fn push(&mut self, renderer: &TerminalRenderer, delta: &str) -> Option<String> {
         self.pending.push_str(delta);
-        let split = find_stream_safe_boundary(&self.pending)?;
+        let split = self.advance_stream_safe_boundary()?;
         let ready = self.pending[..split].to_string();
         self.pending.drain(..split);
+        self.scan_offset = self.scan_offset.saturating_sub(split);
         Some(renderer.markdown_to_ansi(&ready))
     }
 
     #[must_use]
     pub fn flush(&mut self, renderer: &TerminalRenderer) -> Option<String> {
+        self.scan_offset = 0;
+        self.in_fence = false;
         if self.pending.trim().is_empty() {
             self.pending.clear();
             None
@@ -610,6 +611,28 @@ impl MarkdownStreamState {
             let pending = std::mem::take(&mut self.pending);
             Some(renderer.markdown_to_ansi(&pending))
         }
+    }
+
+    /// Incrementally scan only newly completed lines (ending in `\n`) so streaming
+    /// long paragraphs or code blocks stays O(N) instead of O(N²).
+    fn advance_stream_safe_boundary(&mut self) -> Option<usize> {
+        let mut last_boundary = None;
+        let mut cursor = self.scan_offset;
+        while let Some(rel_nl) = self.pending[cursor..].find('\n') {
+            let line_end = cursor + rel_nl + 1;
+            let trimmed = self.pending[cursor..line_end].trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                self.in_fence = !self.in_fence;
+                if !self.in_fence {
+                    last_boundary = Some(line_end);
+                }
+            } else if !self.in_fence && trimmed.is_empty() {
+                last_boundary = Some(line_end);
+            }
+            cursor = line_end;
+        }
+        self.scan_offset = cursor;
+        last_boundary
     }
 }
 
@@ -624,40 +647,27 @@ fn apply_code_block_background(line: &str) -> String {
     format!("\u{1b}[48;5;236m{with_background}\u{1b}[0m{trailing_newline}")
 }
 
-fn find_stream_safe_boundary(markdown: &str) -> Option<usize> {
-    let mut in_fence = false;
-    let mut last_boundary = None;
-
-    for (offset, line) in markdown.split_inclusive('\n').scan(0usize, |cursor, line| {
-        let start = *cursor;
-        *cursor += line.len();
-        Some((start, line))
-    }) {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            if !in_fence {
-                last_boundary = Some(offset + line.len());
+fn visible_width(input: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
             }
-            continue;
-        }
-
-        if in_fence {
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            last_boundary = Some(offset + line.len());
+        } else {
+            count += 1;
         }
     }
-
-    last_boundary
+    count
 }
 
-fn visible_width(input: &str) -> usize {
-    strip_ansi(input).chars().count()
-}
-
+#[cfg(test)]
 fn strip_ansi(input: &str) -> String {
     let mut output = String::new();
     let mut chars = input.chars().peekable();

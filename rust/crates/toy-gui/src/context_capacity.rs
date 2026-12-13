@@ -258,10 +258,7 @@ impl Discovery {
 }
 
 fn query(settings: &Settings) -> api::ModelLimits {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(runtime) = crate::client::shared_tokio_runtime() else {
         return api::ModelLimits::default();
     };
     let Ok(client) = crate::client::metadata_client(settings) else {

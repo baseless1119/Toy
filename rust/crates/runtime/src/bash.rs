@@ -96,6 +96,8 @@ pub fn execute_bash_with_context(
     trace.record("sandbox_begin", None);
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
     trace.record("sandbox_done", None);
+    // Keep a dedicated current-thread runtime per foreground bash invocation so
+    // blocking stdio pipe reads are isolated and traced during shutdown.
     let runtime = Builder::new_current_thread().enable_all().build()?;
     trace.record("runtime_ready", None);
     let result = runtime.block_on(execute_bash_async_with_context(
@@ -463,7 +465,7 @@ fn prepare_command(
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
 ) -> Command {
-    if create_dirs {
+    if create_dirs && sandbox_status.filesystem_active {
         prepare_sandbox_dirs(cwd);
     }
 
@@ -492,7 +494,7 @@ fn prepare_tokio_command(
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
 ) -> TokioCommand {
-    if create_dirs {
+    if create_dirs && sandbox_status.filesystem_active {
         prepare_sandbox_dirs(cwd);
     }
 

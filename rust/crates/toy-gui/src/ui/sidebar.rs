@@ -624,11 +624,7 @@ fn session_row(
             egui::pos2(rect.right() - 15.0, rect.top() + 17.0),
             Vec2::splat(13.0),
         );
-        egui::Spinner::new()
-            .color(t.accent)
-            .paint_at(ui, spinner_rect);
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(60));
+        crate::ui::paint_activity_indicator(ui, spinner_rect, t.accent);
     } else if !hovered {
         ui.painter().text(
             egui::pos2(rect.right() - 12.0, rect.center().y),

@@ -141,6 +141,13 @@ impl SessionTree {
         serde_json::to_string_pretty(self)
     }
 
+    /// Serialize an already-validated tree without repeating full-tree JSON
+    /// payload validation. Callers must have validated the tree via
+    /// `restore_session` immediately prior to serialization.
+    pub(crate) fn to_json_validated(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     pub fn from_json(value: &str) -> Result<Self, serde_json::Error> {
         let tree: Self = serde_json::from_str(value)?;
         tree.validate().map_err(serde::de::Error::custom)?;

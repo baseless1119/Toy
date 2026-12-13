@@ -10,14 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use api::{
     AnthropicClient, ApiProtocol, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock,
     InputMessage, MessageRequest, MessageResponse, OutputContentBlock,
-    StreamEvent as ApiStreamEvent, SystemPrompt, SystemPromptBlock, ToolChoice, ToolDefinition,
+    StreamEvent as ApiStreamEvent, SystemPrompt, ToolChoice, ToolDefinition,
     ToolResultContentBlock,
 };
 
@@ -89,8 +89,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             output_format,
             allowed_tools,
             permission_mode,
-        } => LiveCli::new(model, true, allowed_tools, permission_mode)?
-            .run_turn_with_output(&prompt, output_format)?,
+        } => {
+            let emit_output = matches!(output_format, CliOutputFormat::Text);
+            LiveCli::new_with_emit(model, true, emit_output, allowed_tools, permission_mode)?
+                .run_turn_with_output(&prompt, output_format)?;
+        }
         CliAction::Init => run_init()?,
         CliAction::Repl {
             model,
@@ -209,20 +212,11 @@ fn run_jsonl(
         stream_events,
         inner_steering,
     };
-    let mut cli = LiveCli::new(model, true, None, permission_mode)?;
-    // JSONL owns stdout exclusively; disable the human streaming renderer.
-    cli.runtime = build_runtime(
-        cli.runtime.session_tree().clone(),
-        cli.model.clone(),
-        cli.system_prompt.clone(),
-        true,
-        false,
-        cli.allowed_tools.clone(),
-        cli.permission_mode,
-    )?;
+    // JSONL owns stdout exclusively; disable the human streaming renderer at creation.
+    let mut cli = LiveCli::new_with_emit(model, true, false, None, permission_mode)?;
     jsonl::serve(
         BufReader::new(io::stdin()),
-        io::stdout(),
+        BufWriter::new(io::stdout()),
         cli.protocol_checkpoint(),
         env::current_dir()?,
         options,
@@ -1266,6 +1260,16 @@ impl LiveCli {
         allowed_tools: Option<AllowedToolSet>,
         permission_mode: PermissionMode,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_emit(model, enable_tools, true, allowed_tools, permission_mode)
+    }
+
+    fn new_with_emit(
+        model: String,
+        enable_tools: bool,
+        emit_output: bool,
+        allowed_tools: Option<AllowedToolSet>,
+        permission_mode: PermissionMode,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let system_prompt = build_system_prompt()?;
         let session = create_managed_session_handle()?;
         let runtime = build_runtime(
@@ -1273,7 +1277,7 @@ impl LiveCli {
             model.clone(),
             system_prompt.clone(),
             enable_tools,
-            true,
+            emit_output,
             allowed_tools.clone(),
             permission_mode,
         )?;
@@ -1445,16 +1449,6 @@ impl LiveCli {
     }
 
     fn run_prompt_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let session = self.runtime.session_tree().clone();
-        let mut runtime = build_runtime(
-            session,
-            self.model.clone(),
-            self.system_prompt.clone(),
-            true,
-            false,
-            self.allowed_tools.clone(),
-            self.permission_mode,
-        )?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
         let context = RunContext::new(
             self.session.id.clone(),
@@ -1463,13 +1457,12 @@ impl LiveCli {
         );
         let _interrupt_guard = CliInterruptGuard::start(context.clone());
         let mut sink = |_event: runtime::AgentEvent| {};
-        let summary = runtime.run_turn_with_context_events(
+        let summary = self.runtime.run_turn_with_context_events(
             input,
             Some(&mut permission_prompter),
             &context,
             &mut sink,
         );
-        self.runtime = runtime;
         self.persist_session()?;
         let summary = summary?;
         println!(
@@ -2790,7 +2783,7 @@ fn build_runtime(
     let selected_model = model.clone();
     let mut client =
         AnthropicRuntimeClient::new(model, enable_tools, emit_output, allowed_tools.clone())?;
-    client.mcp.clone_from(&mcp);
+    client.set_mcp(mcp.clone());
     let mut executor = CliToolExecutor::new(allowed_tools, emit_output);
     executor.mcp = mcp;
     let mut runtime = ConversationRuntime::new_with_features(
@@ -2865,14 +2858,31 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
     }
 }
 
+fn shared_cli_runtime() -> Result<&'static tokio::runtime::Runtime, Box<dyn std::error::Error>> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("toy-cli-io")
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(error.clone().into()),
+    }
+}
+
 struct AnthropicRuntimeClient {
     mcp: Option<tools::mcp_host::McpHostHandle>,
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
     client: AnthropicClient,
     model: String,
     enable_tools: bool,
     emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
+    cached_tools: Vec<ToolDefinition>,
 }
 
 impl AnthropicRuntimeClient {
@@ -2882,22 +2892,50 @@ impl AnthropicRuntimeClient {
         emit_output: bool,
         allowed_tools: Option<AllowedToolSet>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut client = AnthropicClient::from_auth(resolve_cli_auth_source()?)
+        let ca_path = env::var_os("TOY_CA_CERT")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let client = AnthropicClient::from_auth(resolve_cli_auth_source()?)
             .with_base_url(api::read_base_url())
             .with_protocol(resolve_cli_protocol())
-            .with_user_agent(env::var("TOY_USER_AGENT").ok());
-        if let Some(path) = env::var_os("TOY_CA_CERT") {
-            client = client.with_ca_certificate_from_path(std::path::Path::new(&path))?;
-        }
-        Ok(Self {
+            .with_user_agent(env::var("TOY_USER_AGENT").ok())
+            .with_transport(false, false, ca_path.as_deref())?;
+        let mut this = Self {
             mcp: None,
-            runtime: tokio::runtime::Runtime::new()?,
+            runtime: shared_cli_runtime()?,
             client,
             model,
             enable_tools,
             emit_output,
             allowed_tools,
-        })
+            cached_tools: Vec::new(),
+        };
+        this.rebuild_cached_tools();
+        Ok(this)
+    }
+
+    fn set_mcp(&mut self, mcp: Option<tools::mcp_host::McpHostHandle>) {
+        self.mcp = mcp;
+        self.rebuild_cached_tools();
+    }
+
+    fn rebuild_cached_tools(&mut self) {
+        let mut definitions = filter_tool_specs(self.allowed_tools.as_ref())
+            .into_iter()
+            .map(|spec| ToolDefinition {
+                name: spec.name.to_string(),
+                description: Some(spec.description.to_string()),
+                input_schema: spec.input_schema,
+                cache_control: None,
+            })
+            .collect::<Vec<_>>();
+        if let Some(mcp) = &self.mcp {
+            definitions.extend(mcp.tool_definitions());
+        }
+        if let Some(last) = definitions.last_mut() {
+            last.cache_control = Some(CacheControl::ephemeral());
+        }
+        self.cached_tools = definitions;
     }
 }
 
@@ -2967,35 +3005,15 @@ impl AnthropicRuntimeClient {
         enable_tools: bool,
     ) -> Result<Vec<AssistantEvent>, RuntimeError> {
         let definitions = if enable_tools {
-            let mut definitions = filter_tool_specs(self.allowed_tools.as_ref())
-                .into_iter()
-                .map(|spec| ToolDefinition {
-                    name: spec.name.to_string(),
-                    description: Some(spec.description.to_string()),
-                    input_schema: spec.input_schema,
-                    cache_control: None,
-                })
-                .collect::<Vec<_>>();
-            if let Some(mcp) = &self.mcp {
-                definitions.extend(mcp.tool_definitions());
-            }
-            if let Some(last) = definitions.last_mut() {
-                last.cache_control = Some(CacheControl::ephemeral());
-            }
-            definitions
+            self.cached_tools.clone()
         } else {
             Vec::new()
         };
-        let message_request = MessageRequest {
+        let mut message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: max_tokens_for_model(&self.model),
             messages: convert_messages(&request.messages),
-            system: (!request.system_prompt.is_empty()).then(|| {
-                SystemPrompt::Blocks(vec![SystemPromptBlock::text(
-                    request.system_prompt.join("\n\n"),
-                )
-                .with_cache_control(CacheControl::ephemeral())])
-            }),
+            system: SystemPrompt::from_sections(&request.system_prompt),
             tool_choice: (!definitions.is_empty()).then_some(ToolChoice::Auto),
             tools: (!definitions.is_empty()).then_some(definitions),
             stream: true,
@@ -3013,15 +3031,16 @@ impl AnthropicRuntimeClient {
                 None => self.client.stream_message(&message_request).await,
             }
             .map_err(|error| RuntimeError::new(error.to_string()))?;
-            let mut stdout = io::stdout();
+            let emit_output = self.emit_output;
+            let mut stdout = BufWriter::new(io::stdout());
             let mut sink = io::sink();
-            let out: &mut dyn Write = if self.emit_output {
+            let out: &mut dyn Write = if emit_output {
                 &mut stdout
             } else {
                 &mut sink
             };
-            let renderer = TerminalRenderer::new();
-            if self.emit_output {
+            let renderer = emit_output.then(TerminalRenderer::new);
+            if emit_output {
                 // Remove the spinner line before streaming answer output so the
                 // first token does not overwrite the spinner text.
                 write!(out, "\r\x1b[2K")
@@ -3032,7 +3051,7 @@ impl AnthropicRuntimeClient {
             let mut events = Vec::new();
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
-            let show_thinking = show_thinking_enabled();
+            let show_thinking = emit_output && show_thinking_enabled();
             let mut thinking_open = false;
 
             while let Some(event) = stream
@@ -3044,7 +3063,14 @@ impl AnthropicRuntimeClient {
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
                         for block in start.message.content {
-                            push_output_block(block, out, &mut events, &mut pending_tool, true)?;
+                            push_output_block(
+                                block,
+                                out,
+                                emit_output,
+                                &mut events,
+                                &mut pending_tool,
+                                true,
+                            )?;
                         }
                     }
                     ApiStreamEvent::ContentBlockStart(start) => {
@@ -3059,6 +3085,7 @@ impl AnthropicRuntimeClient {
                         push_output_block(
                             start.content_block,
                             out,
+                            emit_output,
                             &mut events,
                             &mut pending_tool,
                             true,
@@ -3067,10 +3094,12 @@ impl AnthropicRuntimeClient {
                     ApiStreamEvent::ContentBlockDelta(delta) => match delta.delta {
                         ContentBlockDelta::TextDelta { text } => {
                             if !text.is_empty() {
-                                if let Some(rendered) = markdown_stream.push(&renderer, &text) {
-                                    write!(out, "{rendered}")
-                                        .and_then(|()| out.flush())
-                                        .map_err(|error| RuntimeError::new(error.to_string()))?;
+                                if let Some(renderer) = &renderer {
+                                    if let Some(rendered) = markdown_stream.push(renderer, &text) {
+                                        write!(out, "{rendered}")
+                                            .and_then(|()| out.flush())
+                                            .map_err(|error| RuntimeError::new(error.to_string()))?;
+                                    }
                                 }
                                 events.push(AssistantEvent::TextDelta(text));
                             }
@@ -3096,16 +3125,20 @@ impl AnthropicRuntimeClient {
                                 .map_err(|error| RuntimeError::new(error.to_string()))?;
                             thinking_open = false;
                         }
-                        if let Some(rendered) = markdown_stream.flush(&renderer) {
-                            write!(out, "{rendered}")
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                        if let Some(renderer) = &renderer {
+                            if let Some(rendered) = markdown_stream.flush(renderer) {
+                                write!(out, "{rendered}")
+                                    .and_then(|()| out.flush())
+                                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            }
                         }
                         if let Some((id, name, input)) = pending_tool.take() {
-                            // Display tool call now that input is fully accumulated
-                            writeln!(out, "\n{}", format_tool_call_start(&name, &input))
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            if emit_output {
+                                // Display tool call now that input is fully accumulated
+                                writeln!(out, "\n{}", format_tool_call_start(&name, &input))
+                                    .and_then(|()| out.flush())
+                                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            }
                             events.push(AssistantEvent::ToolUse { id, name, input });
                         }
                     }
@@ -3113,16 +3146,18 @@ impl AnthropicRuntimeClient {
                         events.push(AssistantEvent::Usage(TokenUsage {
                             input_tokens: delta.usage.input_tokens,
                             output_tokens: delta.usage.output_tokens,
-                            cache_creation_input_tokens: 0,
-                            cache_read_input_tokens: 0,
+                            cache_creation_input_tokens: delta.usage.cache_creation_input_tokens,
+                            cache_read_input_tokens: delta.usage.cache_read_input_tokens,
                         }));
                     }
                     ApiStreamEvent::MessageStop(_) => {
                         saw_stop = true;
-                        if let Some(rendered) = markdown_stream.flush(&renderer) {
-                            write!(out, "{rendered}")
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                        if let Some(renderer) = &renderer {
+                            if let Some(rendered) = markdown_stream.flush(renderer) {
+                                write!(out, "{rendered}")
+                                    .and_then(|()| out.flush())
+                                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                            }
                         }
                         events.push(AssistantEvent::MessageStop);
                     }
@@ -3150,15 +3185,13 @@ impl AnthropicRuntimeClient {
                 return Ok(events);
             }
 
+            message_request.stream = false;
             let response = self
                 .client
-                .send_message(&MessageRequest {
-                    stream: false,
-                    ..message_request.clone()
-                })
+                .send_message(&message_request)
                 .await
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
-            let events = response_to_events(response, out)?;
+            let events = response_to_events(response, out, emit_output)?;
             for event in &events {
                 if let AssistantEvent::TextDelta(text) = event {
                     on_text(text);
@@ -3583,6 +3616,7 @@ fn truncate_for_summary(value: &str, limit: usize) -> String {
 fn push_output_block(
     block: OutputContentBlock,
     out: &mut (impl Write + ?Sized),
+    emit_output: bool,
     events: &mut Vec<AssistantEvent>,
     pending_tool: &mut Option<(String, String, String)>,
     streaming_tool_input: bool,
@@ -3590,10 +3624,12 @@ fn push_output_block(
     match block {
         OutputContentBlock::Text { text } => {
             if !text.is_empty() {
-                let rendered = TerminalRenderer::new().markdown_to_ansi(&text);
-                write!(out, "{rendered}")
-                    .and_then(|()| out.flush())
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                if emit_output {
+                    let rendered = TerminalRenderer::new().markdown_to_ansi(&text);
+                    write!(out, "{rendered}")
+                        .and_then(|()| out.flush())
+                        .map_err(|error| RuntimeError::new(error.to_string()))?;
+                }
                 events.push(AssistantEvent::TextDelta(text));
             }
         }
@@ -3612,7 +3648,11 @@ fn push_output_block(
             *pending_tool = Some((id, name, initial_input));
         }
         OutputContentBlock::Thinking { thinking, .. } => {
-            if !streaming_tool_input && show_thinking_enabled() && !thinking.is_empty() {
+            if emit_output
+                && !streaming_tool_input
+                && show_thinking_enabled()
+                && !thinking.is_empty()
+            {
                 write!(out, "\n\x1b[2m[thinking] {thinking}\x1b[0m\n")
                     .and_then(|()| out.flush())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
@@ -3625,12 +3665,20 @@ fn push_output_block(
 fn response_to_events(
     response: MessageResponse,
     out: &mut (impl Write + ?Sized),
+    emit_output: bool,
 ) -> Result<Vec<AssistantEvent>, RuntimeError> {
     let mut events = Vec::new();
     let mut pending_tool = None;
 
     for block in response.content {
-        push_output_block(block, out, &mut events, &mut pending_tool, false)?;
+        push_output_block(
+            block,
+            out,
+            emit_output,
+            &mut events,
+            &mut pending_tool,
+            false,
+        )?;
         if let Some((id, name, input)) = pending_tool.take() {
             events.push(AssistantEvent::ToolUse { id, name, input });
         }
@@ -3678,6 +3726,67 @@ fn return_code_label(code: i32) -> String {
 }
 
 impl ToolExecutor for CliToolExecutor {
+    fn supports_parallel_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute_read_only_batch(
+        &mut self,
+        calls: &[(&str, &str)],
+        context: &RunContext,
+    ) -> Vec<runtime::ToolResult> {
+        const MAX_PARALLEL_READ_ONLY: usize = 8;
+        let cwd = context.cwd();
+        let allowed_tools = self.allowed_tools.as_ref();
+        let mut results = Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(MAX_PARALLEL_READ_ONLY) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&(tool_name, input)| {
+                        scope.spawn(move || {
+                            let started = std::time::Instant::now();
+                            if context.is_cancelled() {
+                                let mut res = runtime::ToolResult::error("tool cancelled");
+                                res.timed_out = context.is_timed_out();
+                                res.cancelled = !res.timed_out;
+                                return res;
+                            }
+                            if allowed_tools.is_some_and(|allowed| !allowed.contains(tool_name)) {
+                                return runtime::ToolResult::error(format!(
+                                    "tool '{tool_name}' is not enabled in this session"
+                                ));
+                            }
+                            let res = serde_json::from_str::<serde_json::Value>(input)
+                                .map_err(|error| format!("invalid tool input JSON: {error}"))
+                                .and_then(|value| {
+                                    tools::execute_tool_in_cwd(cwd, tool_name, &value)
+                                        .unwrap_or_else(|| {
+                                            Err(format!("unsupported read-only tool: {tool_name}"))
+                                        })
+                                });
+                            let mut structured = match res {
+                                Ok(output) => runtime::ToolResult::success(output),
+                                Err(error) => runtime::ToolResult::error(error),
+                            };
+                            structured.duration_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            structured
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    results.push(
+                        handle.join().unwrap_or_else(|_| {
+                            runtime::ToolResult::error("read-only tool panicked")
+                        }),
+                    );
+                }
+            });
+        }
+        results
+    }
+
     fn execute_result_with_context(
         &mut self,
         tool_name: &str,
@@ -3697,6 +3806,9 @@ impl ToolExecutor for CliToolExecutor {
             result.cancelled = context.is_cancelled() && !result.timed_out;
             result.is_error |= result.cancelled || result.timed_out;
             return result;
+        }
+        if !self.tool_allowed("bash") {
+            return runtime::ToolResult::error("tool 'bash' is not enabled in this session");
         }
         let started = std::time::Instant::now();
         let result = serde_json::from_str::<runtime::BashCommandInput>(input)
@@ -4729,6 +4841,7 @@ mod tests {
                 text: "# Heading".to_string(),
             },
             &mut out,
+            true,
             &mut events,
             &mut pending_tool,
             false,
@@ -4753,6 +4866,7 @@ mod tests {
                 input: json!({}),
             },
             &mut out,
+            true,
             &mut events,
             &mut pending_tool,
             true,
@@ -4791,6 +4905,7 @@ mod tests {
                 request_id: None,
             },
             &mut out,
+            false,
         )
         .expect("response conversion should succeed");
 
@@ -4826,6 +4941,7 @@ mod tests {
                 request_id: None,
             },
             &mut out,
+            false,
         )
         .expect("response conversion should succeed");
 

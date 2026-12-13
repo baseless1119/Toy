@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -7,12 +8,13 @@ use serde_json::Value;
 
 use crate::codex;
 use crate::error::ApiError;
-use crate::openai::{request_to_openai, response_from_openai, OpenAiStreamTranslator};
+use crate::openai::{request_to_openai_with_stream, response_from_openai, OpenAiStreamTranslator};
 use crate::sse::SseParser;
 use crate::types::{
     ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
-    MessageDelta, MessageDeltaEvent, MessageRequest, MessageResponse, MessageStartEvent,
-    MessageStopEvent, OutputContentBlock, StreamEvent,
+    InputMessage, MessageDelta, MessageDeltaEvent, MessageRequest, MessageResponse,
+    MessageStartEvent, MessageStopEvent, OutputContentBlock, StreamEvent, SystemPrompt, ToolChoice,
+    ToolDefinition,
 };
 use runtime::RunContext;
 
@@ -24,7 +26,9 @@ const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_RETRIES: u32 = 2;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 const MAX_RETRY_AFTER_SECS_F64: f64 = 60.0;
 
@@ -135,7 +139,7 @@ pub struct AnthropicClient {
 
 mod gateway;
 mod models;
-pub use models::ModelLimits;
+pub use models::{ModelLimits, ModelProbe};
 
 async fn wait_for_context_cancellation(context: &RunContext) {
     loop {
@@ -146,10 +150,27 @@ async fn wait_for_context_cancellation(context: &RunContext) {
     }
 }
 
-/// 传输请求体；网关的 `Gateway` 请求仅单次发送，不进入自动重试路径。
-#[derive(Clone, Copy)]
+/// Borrowed view of `MessageRequest` overriding `stream` without cloning messages or tool schemas.
+#[derive(Serialize)]
+struct BorrowedMessageRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    messages: &'a [InputMessage],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'a SystemPrompt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolDefinition]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a ToolChoice>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<&'a Value>,
+}
+
+/// 传输请求体；消息请求在重试循环外一次性序列化，避免重复深拷贝和重复 JSON 编码。
 enum ApiCall<'a> {
-    Message(&'a MessageRequest),
+    MessageBytes(&'a [u8]),
     Gateway(&'a str, &'a Value),
 }
 
@@ -280,9 +301,45 @@ impl AnthropicClient {
         Ok(self)
     }
 
+    /// Apply proxy, TLS verification, and optional extra CA PEM bundle in a single
+    /// `reqwest::Client` build instead of rebuilding once per setter.
+    pub fn with_transport(
+        mut self,
+        no_proxy: bool,
+        accept_invalid_certs: bool,
+        ca_path: Option<&Path>,
+    ) -> Result<Self, ApiError> {
+        let certificates = match ca_path {
+            Some(path) => {
+                let pem = std::fs::read(path)?;
+                let certs = reqwest::Certificate::from_pem_bundle(&pem)?;
+                if certs.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "CA file contains no PEM certificates",
+                    )
+                    .into());
+                }
+                certs
+            }
+            None => Vec::new(),
+        };
+        let needs_custom = no_proxy || accept_invalid_certs || !certificates.is_empty();
+        self.no_proxy = no_proxy;
+        self.accept_invalid_certs = accept_invalid_certs;
+        self.ca_certificates = certificates;
+        if needs_custom {
+            self.rebuild_http_client()?;
+        } else {
+            self.http = default_http_client();
+        }
+        Ok(self)
+    }
+
     fn rebuild_http_client(&mut self) -> Result<(), ApiError> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .read_timeout(DEFAULT_READ_TIMEOUT)
             .tcp_keepalive(DEFAULT_TCP_KEEPALIVE);
         if self.no_proxy {
             builder = builder.no_proxy();
@@ -320,6 +377,35 @@ impl AnthropicClient {
         self.protocol
     }
 
+    fn serialize_message_body(
+        &self,
+        request: &MessageRequest,
+        stream: bool,
+    ) -> Result<Vec<u8>, ApiError> {
+        match self.protocol {
+            ApiProtocol::Anthropic => {
+                let borrowed = BorrowedMessageRequest {
+                    model: &request.model,
+                    max_tokens: request.max_tokens,
+                    messages: &request.messages,
+                    system: request.system.as_ref(),
+                    tools: request.tools.as_deref(),
+                    tool_choice: request.tool_choice.as_ref(),
+                    stream,
+                    metadata: request.metadata.as_ref(),
+                };
+                serde_json::to_vec(&borrowed).map_err(ApiError::from)
+            }
+            ApiProtocol::OpenAi => {
+                let openai = request_to_openai_with_stream(request, stream);
+                serde_json::to_vec(&openai).map_err(ApiError::from)
+            }
+            ApiProtocol::CodexAppServer => Err(ApiError::Gateway(
+                "codex gateway uses the /v2/context and /v2/turn endpoints".to_string(),
+            )),
+        }
+    }
+
     pub async fn send_message(
         &self,
         request: &MessageRequest,
@@ -329,12 +415,9 @@ impl AnthropicClient {
                 "codex gateway requires a run context with a session id".to_string(),
             ));
         }
-        let request = MessageRequest {
-            stream: false,
-            ..request.clone()
-        };
+        let body = self.serialize_message_body(request, false)?;
         let response = self
-            .send_with_retry(ApiCall::Message(&request), None)
+            .send_with_retry(ApiCall::MessageBytes(&body), None)
             .await?;
         let request_id = request_id_from_headers(response.headers());
         let mut response = match self.protocol {
@@ -361,12 +444,9 @@ impl AnthropicClient {
         if self.protocol == ApiProtocol::CodexAppServer {
             return self.guarded_gateway_turn(request, context).await;
         }
-        let request = MessageRequest {
-            stream: false,
-            ..request.clone()
-        };
+        let body = self.serialize_message_body(request, false)?;
         let response = self
-            .send_with_retry(ApiCall::Message(&request), Some(context))
+            .send_with_retry(ApiCall::MessageBytes(&body), Some(context))
             .await?;
         let request_id = request_id_from_headers(response.headers());
         let mut response = match self.protocol {
@@ -393,8 +473,9 @@ impl AnthropicClient {
                 "codex gateway requires stream_message_with_context".to_string(),
             ));
         }
+        let body = self.serialize_message_body(request, true)?;
         let response = self
-            .send_with_retry(ApiCall::Message(&request.clone().with_streaming()), None)
+            .send_with_retry(ApiCall::MessageBytes(&body), None)
             .await?;
         Ok(MessageStream {
             request_id: request_id_from_headers(response.headers()),
@@ -418,7 +499,7 @@ impl AnthropicClient {
             attempts += 1;
             let request_result = if let Some(context) = context {
                 tokio::select! {
-                    result = self.send_raw_request(call) => result,
+                    result = self.send_raw_request(&call) => result,
                     () = wait_for_context_cancellation(context) => {
                         return Err(ApiError::Auth(String::from(
                             if context.is_timed_out() { "request timed out" } else { "request cancelled" },
@@ -426,7 +507,7 @@ impl AnthropicClient {
                     }
                 }
             } else {
-                self.send_raw_request(call).await
+                self.send_raw_request(&call).await
             };
             let mut retry_after_hint = None;
             match request_result {
@@ -478,13 +559,11 @@ impl AnthropicClient {
     ) -> Result<MessageStream, ApiError> {
         if self.protocol == ApiProtocol::CodexAppServer {
             let response = self.guarded_gateway_turn(request, context).await?;
-            return Ok(MessageStream::from_response(&response));
+            return Ok(MessageStream::from_response(response));
         }
+        let body = self.serialize_message_body(request, true)?;
         let response = self
-            .send_with_retry(
-                ApiCall::Message(&request.clone().with_streaming()),
-                Some(context),
-            )
+            .send_with_retry(ApiCall::MessageBytes(&body), Some(context))
             .await?;
         Ok(MessageStream {
             request_id: request_id_from_headers(response.headers()),
@@ -545,26 +624,31 @@ impl AnthropicClient {
     }
 
     async fn post_gateway(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
-        let response = self.send_raw_request(ApiCall::Gateway(path, body)).await?;
+        let response = self.send_raw_request(&ApiCall::Gateway(path, body)).await?;
         let response = expect_success(response).await?;
         Ok(response.json::<Value>().await?)
     }
 
-    async fn send_raw_request(&self, call: ApiCall<'_>) -> Result<reqwest::Response, ApiError> {
+    async fn send_raw_request(&self, call: &ApiCall<'_>) -> Result<reqwest::Response, ApiError> {
         let base_url = self.base_url.trim_end_matches('/');
         match call {
-            ApiCall::Message(request) => {
+            ApiCall::MessageBytes(body) => {
                 let request_builder = match self.protocol {
                     ApiProtocol::Anthropic => {
                         let request_url = format!("{base_url}/v1/messages");
-                        self.auth
+                        let builder = self
+                            .auth
                             .apply(
                                 self.http
                                     .post(&request_url)
                                     .header("anthropic-version", ANTHROPIC_VERSION)
                                     .header("content-type", "application/json"),
                             )
-                            .json(request)
+                            .body((*body).to_vec());
+                        match &self.user_agent {
+                            Some(user_agent) => builder.header("user-agent", user_agent),
+                            None => builder,
+                        }
                     }
                     ApiProtocol::OpenAi => {
                         let request_url = format!("{base_url}/chat/completions");
@@ -575,7 +659,7 @@ impl AnthropicClient {
                                     .post(&request_url)
                                     .header("content-type", "application/json"),
                             )
-                            .json(&request_to_openai(request));
+                            .body((*body).to_vec());
                         match &self.user_agent {
                             Some(user_agent) => builder.header("user-agent", user_agent),
                             None => builder,
@@ -632,11 +716,17 @@ impl AnthropicClient {
 }
 
 fn default_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static DEFAULT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    DEFAULT_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+                .read_timeout(DEFAULT_READ_TIMEOUT)
+                .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 fn read_env_non_empty(key: &str) -> Result<Option<String>, ApiError> {
@@ -694,9 +784,10 @@ impl MessageStream {
     }
 
     /// 把一次性完整响应包装成 Anthropic 风格的事件流。
-    fn from_response(response: &MessageResponse) -> Self {
+    fn from_response(response: MessageResponse) -> Self {
+        let request_id = response.request_id.clone();
         Self {
-            request_id: response.request_id.clone(),
+            request_id,
             response: None,
             parser: SseParser::new(),
             pending: synthetic_events(response).into(),
@@ -729,51 +820,43 @@ impl MessageStream {
             };
             match response.chunk().await? {
                 Some(chunk) => {
-                    if self.openai.is_some() {
-                        let frames = self.parser.push_frames(&chunk);
-                        self.translate_frames(frames)?;
+                    if let Some(translator) = self.openai.as_mut() {
+                        let pending = &mut self.pending;
+                        self.parser.push_frames_with(&chunk, |frame| {
+                            pending.extend(translator.push(frame)?);
+                            Ok(())
+                        })?;
                     } else {
-                        self.pending.extend(self.parser.push(&chunk)?);
+                        self.parser.push_into(&chunk, &mut self.pending)?;
                     }
                 }
                 None => {
                     self.done = true;
-                    if self.openai.is_some() {
+                    if let Some(translator) = self.openai.as_mut() {
                         let frames = self.parser.take_remaining_frames();
-                        self.translate_frames(frames)?;
-                        if let Some(translator) = self.openai.as_mut() {
-                            let events = translator.finish();
-                            self.pending.extend(events);
+                        for frame in frames {
+                            self.pending.extend(translator.push(&frame)?);
                         }
+                        self.pending.extend(translator.finish());
                     }
                 }
             }
         }
     }
-
-    fn translate_frames(&mut self, frames: Vec<String>) -> Result<(), ApiError> {
-        let mut events = Vec::new();
-        if let Some(translator) = self.openai.as_mut() {
-            for frame in frames {
-                events.extend(translator.push(&frame)?);
-            }
-        }
-        self.pending.extend(events);
-        Ok(())
-    }
 }
 
 /// 将完整响应展开为标准的 Anthropic 流事件序列，供只解析 SSE 的宿主复用。
-fn synthetic_events(response: &MessageResponse) -> Vec<StreamEvent> {
-    let mut events = Vec::new();
+fn synthetic_events(mut response: MessageResponse) -> Vec<StreamEvent> {
+    let content = std::mem::take(&mut response.content);
+    let stop_reason = response.stop_reason.clone();
+    let stop_sequence = response.stop_sequence.clone();
+    let usage = response.usage.clone();
+    let mut events = Vec::with_capacity(content.len() * 3 + 3);
     events.push(StreamEvent::MessageStart(MessageStartEvent {
-        message: MessageResponse {
-            content: Vec::new(),
-            ..response.clone()
-        },
+        message: response,
     }));
 
-    for (index, block) in response.content.iter().enumerate() {
+    for (index, block) in content.into_iter().enumerate() {
         let index = u32::try_from(index).unwrap_or(u32::MAX);
         match block {
             OutputContentBlock::Text { text } => {
@@ -785,15 +868,15 @@ fn synthetic_events(response: &MessageResponse) -> Vec<StreamEvent> {
                 }));
                 events.push(StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
                     index,
-                    delta: ContentBlockDelta::TextDelta { text: text.clone() },
+                    delta: ContentBlockDelta::TextDelta { text },
                 }));
             }
             OutputContentBlock::ToolUse { id, name, input } => {
                 events.push(StreamEvent::ContentBlockStart(ContentBlockStartEvent {
                     index,
                     content_block: OutputContentBlock::ToolUse {
-                        id: id.clone(),
-                        name: name.clone(),
+                        id,
+                        name,
                         input: serde_json::json!({}),
                     },
                 }));
@@ -822,17 +905,13 @@ fn synthetic_events(response: &MessageResponse) -> Vec<StreamEvent> {
                 if !thinking.is_empty() {
                     events.push(StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
                         index,
-                        delta: ContentBlockDelta::ThinkingDelta {
-                            thinking: thinking.clone(),
-                        },
+                        delta: ContentBlockDelta::ThinkingDelta { thinking },
                     }));
                 }
                 if let Some(signature) = signature {
                     events.push(StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
                         index,
-                        delta: ContentBlockDelta::SignatureDelta {
-                            signature: signature.clone(),
-                        },
+                        delta: ContentBlockDelta::SignatureDelta { signature },
                     }));
                 }
             }
@@ -844,10 +923,10 @@ fn synthetic_events(response: &MessageResponse) -> Vec<StreamEvent> {
 
     events.push(StreamEvent::MessageDelta(MessageDeltaEvent {
         delta: MessageDelta {
-            stop_reason: response.stop_reason.clone(),
-            stop_sequence: response.stop_sequence.clone(),
+            stop_reason,
+            stop_sequence,
         },
-        usage: response.usage.clone(),
+        usage,
     }));
     events.push(StreamEvent::MessageStop(MessageStopEvent {}));
     events
@@ -860,7 +939,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
 }
 
 async fn expect_success_with_retry_after(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
 ) -> Result<reqwest::Response, (ApiError, Option<Duration>)> {
     let status = response.status();
     if status.is_success() {
@@ -868,7 +947,16 @@ async fn expect_success_with_retry_after(
     }
 
     let retry_after = retry_after_from_headers(response.headers());
-    let body = response.text().await.unwrap_or_else(|_| String::new());
+    let mut raw_body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(raw_body.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        raw_body.extend_from_slice(&chunk[..take]);
+    }
+    let body = String::from_utf8_lossy(&raw_body).into_owned();
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     // 上下文窗口耗尽、Codex 本轮等待超时都属于"线程状态已不可信"：
     // 同一请求重试不会成功，必须由调用方压缩历史或重建远端线程。

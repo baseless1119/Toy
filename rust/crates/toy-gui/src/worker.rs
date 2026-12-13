@@ -137,7 +137,13 @@ pub fn spawn_turn(request: TurnRequest, tx: Sender<UiEvent>, control: TurnContro
             request.user_input.clone(),
         )));
         let prepared = control.token().and_then(|cancel| {
-            prepare_conversation(&request, &tx, &cancel, Arc::clone(&checkpoint))
+            prepare_conversation(
+                &request,
+                &tx,
+                &cancel,
+                Some(control.clone()),
+                Arc::clone(&checkpoint),
+            )
         });
         let mut conversation = match prepared {
             Ok(conversation) => conversation,
@@ -379,10 +385,13 @@ fn prepare_conversation(
     request: &TurnRequest,
     tx: &Sender<UiEvent>,
     cancel: &Arc<AtomicBool>,
+    control: Option<TurnControl>,
     checkpoint: Arc<std::sync::Mutex<runtime::TurnCheckpointRecorder>>,
 ) -> Result<ConversationRuntime<GuiApiClient, GuiToolExecutor>, String> {
     let skills = runtime::ResourceLoader::new(&request.project_root).skill_index_from_environment();
-    prepare_conversation_with_skills_and_checkpoint(request, tx, cancel, skills, checkpoint)
+    prepare_conversation_with_skills_and_checkpoint(
+        request, tx, cancel, control, skills, checkpoint,
+    )
 }
 
 #[cfg(test)]
@@ -397,13 +406,14 @@ fn prepare_conversation_with_skills(
         request.session_id.clone(),
         request.user_input.clone(),
     )));
-    prepare_conversation_with_skills_and_checkpoint(request, tx, cancel, skills, checkpoint)
+    prepare_conversation_with_skills_and_checkpoint(request, tx, cancel, None, skills, checkpoint)
 }
 
 fn prepare_conversation_with_skills_and_checkpoint(
     request: &TurnRequest,
     tx: &Sender<UiEvent>,
     cancel: &Arc<AtomicBool>,
+    control: Option<TurnControl>,
     skills: runtime::SkillIndex,
     checkpoint: Arc<std::sync::Mutex<runtime::TurnCheckpointRecorder>>,
 ) -> Result<ConversationRuntime<GuiApiClient, GuiToolExecutor>, String> {
@@ -447,6 +457,7 @@ fn prepare_conversation_with_skills_and_checkpoint(
     let executor = GuiToolExecutor {
         agent_backend: client.agent_backend(request.permission_mode),
         cancel: cancel.clone(),
+        control,
         project_root: request.project_root.clone(),
         redteam_enabled: request.settings.redteam_enabled,
         tx: tx.clone(),
@@ -458,6 +469,10 @@ fn prepare_conversation_with_skills_and_checkpoint(
         .map_err(|error| error.to_string())?;
     let cp_root = request.project_root.clone();
     let cp_session_id = request.session_id.clone();
+    let reserved_output = match request.settings.parameters().output {
+        0 => request.settings.max_tokens,
+        configured => configured,
+    } as usize;
     let mut conversation = ConversationRuntime::new_with_features(
         session,
         client,
@@ -467,7 +482,7 @@ fn prepare_conversation_with_skills_and_checkpoint(
         features,
     )
     .with_context_window(request.settings.context_window as usize)
-    .with_reserved_output_tokens(request.settings.parameters().output as usize)
+    .with_reserved_output_tokens(reserved_output)
     .with_tree_checkpoint(move |tree| {
         // 长任务每次工具迭代完成或压缩后增量原子落盘权威树，避免中途崩溃丢失进度。
         let _ = runtime::save_session_tree(&cp_root, &cp_session_id, tree);
@@ -625,10 +640,19 @@ impl runtime::PermissionPrompter for GuiPermissionPrompter {
     }
 }
 
+struct CwdGuard(PathBuf);
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 struct GuiToolExecutor {
     agent_backend: tools::AgentBackend,
     redteam_enabled: bool,
     cancel: Arc<AtomicBool>,
+    control: Option<TurnControl>,
     project_root: PathBuf,
     tx: Sender<UiEvent>,
     checkpoint: Arc<std::sync::Mutex<runtime::TurnCheckpointRecorder>>,
@@ -725,25 +749,29 @@ impl ToolExecutor for GuiToolExecutor {
         calls: &[(&str, &str)],
         context: &runtime::RunContext,
     ) -> Vec<runtime::ToolResult> {
+        const MAX_PARALLEL_READ_ONLY: usize = 8;
         let project_root = &self.project_root;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = calls
-                .iter()
-                .map(|&(tool_name, input)| {
-                    scope.spawn(move || {
-                        execute_read_only_direct(project_root, tool_name, input, context)
+        let mut results = Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(MAX_PARALLEL_READ_ONLY) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&(tool_name, input)| {
+                        scope.spawn(move || {
+                            execute_read_only_direct(project_root, tool_name, input, context)
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| runtime::ToolResult::error("read-only tool panicked"))
-                })
-                .collect()
-        })
+                    .collect();
+                for handle in handles {
+                    results.push(
+                        handle.join().unwrap_or_else(|_| {
+                            runtime::ToolResult::error("read-only tool panicked")
+                        }),
+                    );
+                }
+            });
+        }
+        results
     }
 }
 
@@ -851,7 +879,7 @@ impl GuiToolExecutor {
             })
             .map_err(|_| ToolError::new("计划确认界面已关闭，计划未生效"))?;
         loop {
-            if context.is_cancelled() || self.cancel.load(Ordering::Acquire) {
+            if context.is_cancelled() {
                 return Err(ToolError::new("已停止生成"));
             }
             match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -871,11 +899,16 @@ impl GuiToolExecutor {
         input: &str,
         context: Option<&runtime::RunContext>,
     ) -> Result<String, ToolError> {
-        let cancelled = || {
-            context.map_or_else(
-                || self.cancel.load(Ordering::Acquire),
-                runtime::RunContext::is_cancelled,
-            )
+        let cancelled = || match context {
+            Some(context) => context.is_cancelled(),
+            None => self
+                .control
+                .as_ref()
+                .and_then(|control| control.token().ok())
+                .map_or_else(
+                    || self.cancel.load(Ordering::Acquire),
+                    |token| token.load(Ordering::Acquire),
+                ),
         };
         if cancelled() {
             return Err(ToolError::new("已停止生成"));
@@ -907,6 +940,16 @@ impl GuiToolExecutor {
                 }
             }
         }
+        if let Some(result) = tools::execute_tool_in_cwd(&self.project_root, tool_name, &value) {
+            return match result {
+                Ok(output) => Ok(cap_tool_output(&self.project_root, tool_name, &output)),
+                Err(error) => Err(ToolError::new(cap_tool_output(
+                    &self.project_root,
+                    tool_name,
+                    &error,
+                ))),
+            };
+        }
         let _guard = tools::cancellable_project_lock(cancelled)?;
         if cancelled() {
             return Err(ToolError::new("已停止生成"));
@@ -915,12 +958,14 @@ impl GuiToolExecutor {
             .map_err(|error| ToolError::new(format!("读取当前目录失败: {error}")))?;
         std::env::set_current_dir(&self.project_root)
             .map_err(|error| ToolError::new(format!("切换项目目录失败: {error}")))?;
+        let cwd_guard = CwdGuard(previous_dir.clone());
         let result = tools::execute_tool_with_redteam_mode(
             tool_name,
             &value,
             self.redteam_enabled,
             Some(&self.agent_backend),
         );
+        std::mem::forget(cwd_guard);
         let restore_result = std::env::set_current_dir(previous_dir);
         if let Err(error) = restore_result {
             return Err(ToolError::new(format!("恢复工作目录失败: {error}")));
@@ -995,16 +1040,20 @@ fn prune_offloaded_outputs(dir: &std::path::Path, max_keep: usize) {
 }
 
 fn cap_tool_output(project_root: &std::path::Path, tool_name: &str, output: &str) -> String {
+    if output.len() <= MAX_TOOL_OUTPUT_CHARS {
+        return output.to_string();
+    }
     let total = output.chars().count();
     if total <= MAX_TOOL_OUTPUT_CHARS {
         return output.to_string();
     }
     if tool_name == "read_file" {
         // 读文件保头，并提示用 offset 续读，避免丢失开头内容。
-        let truncated = output
-            .chars()
-            .take(MAX_TOOL_OUTPUT_CHARS)
-            .collect::<String>();
+        let prefix_end = output
+            .char_indices()
+            .nth(MAX_TOOL_OUTPUT_CHARS)
+            .map_or(output.len(), |(index, _)| index);
+        let truncated = &output[..prefix_end];
         return format!(
             "{truncated}\n\n[输出过长，已截断：共 {total} 字符，仅保留前 {MAX_TOOL_OUTPUT_CHARS} 字符。可用 read_file 的 offset 参数继续读取后续内容。]"
         );
@@ -1014,8 +1063,21 @@ fn cap_tool_output(project_root: &std::path::Path, tool_name: &str, output: &str
     let offloaded = offload_tool_output(project_root, tool_name, output);
     let head = MAX_TOOL_OUTPUT_CHARS / 3;
     let tail = MAX_TOOL_OUTPUT_CHARS - head;
-    let prefix: String = output.chars().take(head).collect();
-    let suffix: String = output.chars().skip(total - tail).collect();
+    let prefix_end = output
+        .char_indices()
+        .nth(head)
+        .map_or(output.len(), |(index, _)| index);
+    let suffix_start = if tail == 0 {
+        output.len()
+    } else {
+        output
+            .char_indices()
+            .rev()
+            .nth(tail - 1)
+            .map_or(0, |(index, _)| index)
+    };
+    let prefix = &output[..prefix_end];
+    let suffix = &output[suffix_start..];
     let pointer = offloaded.map_or_else(String::new, |path| {
         format!(
             "；完整输出已保存至 {}（共 {total_lines} 行，可用 read_file 配合 offset/limit 查阅）",
@@ -1066,6 +1128,7 @@ mod tests {
             ),
             redteam_enabled: false,
             cancel: Arc::new(AtomicBool::new(false)),
+            control: None,
             project_root: root.clone(),
             tx,
             checkpoint: Arc::new(std::sync::Mutex::new(runtime::TurnCheckpointRecorder::new(

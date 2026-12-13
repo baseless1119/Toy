@@ -90,10 +90,10 @@ CLI（含 REPL／JSONL）和 GUI 默认只为已显式授权的项目提供 Skil
 
 | 设置 | 说明 |
 | --- | --- |
-| Base URL | 接口根地址：Anthropic 请求 `{base}/v1/messages`，OpenAI 请求 `{base}/chat/completions`，Codex 网关请求 `{base}/v1/turn` |
+| Base URL | 接口根地址：Anthropic 请求 `{base}/v1/messages`，OpenAI 请求 `{base}/chat/completions`，Codex 网关请求 `{base}/v2/context` 与 `{base}/v2/turn` |
 | Token | API Key 或 Bearer Token |
 | 鉴权方式 | `Bearer` 或 `x-api-key` |
-| 接口协议 | `Anthropic Messages`、`OpenAI Chat` 或 `Codex 网关`（OpenAI 模式会在本地转换请求、响应与流式事件；Codex 网关按会话 ID 调用 `/v1/turn`） |
+| 接口协议 | `Anthropic Messages`、`OpenAI Chat` 或 `Codex 网关`（OpenAI 模式会在本地转换请求、响应与流式事件；Codex 网关按会话 ID 调用 `/v2/context` 与 `/v2/turn`） |
 | User-Agent | OpenAI／Codex 网关协议生效；中转站按 UA 白名单拦截时填写（如 `OpenCode/1.0.0`） |
 | 模型 | 模型 ID，由服务商决定 |
 | Max tokens | 单次回复上限，默认 8192 |
@@ -198,7 +198,7 @@ Anthropic 端点：https://open.bigmodel.cn/api/anthropic
 APIKEY：xxxx.xxxxxxxx
 ```
 
-实验性接入 Codex App Server 网关（`POST {base}/v1/turn`，仅同一 Toy 进程内确认连续的新会话）时，需要提供实现该 HTTP turn 接口的网关；不是 Codex App Server 原生 WebSocket／JSON-RPC 直连：
+实验性接入 Codex App Server 网关（`POST {base}/v2/context` 与 `POST {base}/v2/turn`）时，需要提供实现该 HTTP v2 接口的网关；不是 Codex App Server 原生 WebSocket／JSON-RPC 直连：
 
 ```ini
 TOY_API_PROTOCOL=codex
@@ -215,7 +215,7 @@ TOY_CA_CERT=C:\path\to\codex-gateway-ca.crt
 
 - Runtime 的本地 Session Tree 仍是唯一历史来源。网关只接收最新输入；进程内保存连续性指纹，不从网关读取或重建历史／工具 ID。
 - Codex 宿主接入限 CLI／GUI；Feishu 暂不支持该协议，会在创建 API client 前明确拒绝。CLI 可在同一进程中连续对话；GUI 在同一进程中重建 API client 也保留检查。必须从新建会话开始；进程重启后加载旧树、fork、编辑、压缩、模型／系统指令／工具配置变化等导致前缀或配置不匹配时，会要求新建会话，不冒充已同步远端上下文。
-- 远端会话名按进程及连接身份隔离。每进程最多记录 128 个连接／本地会话组合，不淘汰旧记录来假装恢复；达到上限需重启并新建会话。
+- 远端会话名按进程及连接身份隔离。每进程最多保留 128 个连接／本地会话映射，满容时按 LRU 淘汰最久未用的空闲条目（下次使用时重建远端会话并按 v2 协议重放上下文）。
 - 有状态 POST 不自动重试。取消、超时、HTTP／JSON／网关错误、future 被丢弃或远端 threadId 改变后，该会话不能继续；需要新会话。客户端取消不保证远端操作回滚，已有工具副作用不会撤销。
 - API 层 `gateway_turn` 是由调用者管理生命周期的低层接口，不具备宿主连续性检查。宿主使用带 RunContext 的 message API；空身份或并发 writer 被拒绝。
 - 这是完整响应后的合成 stream，不是实时 token streaming；模型与 token 上限由网关控制，Toy 中的模型名仅用于本地标识。不支持强制 tool_choice、混合文本＋工具结果或一次多个工具结果。
@@ -289,13 +289,13 @@ $env:TOY_VERIFY_RETRIES = "3"
 | `TOY_PERMISSION_MODE` | 权限模式 |
 | `TOY_VERIFY_COMMAND` | 修改文件后执行的验证命令 |
 | `TOY_VERIFY_RETRIES` | 验证失败重试次数，默认 2 |
-| `TOY_CODE_AUTO_COMPACT_INPUT_TOKENS` | 输入 token 超过该值时自动压缩历史 |
+| `TOY_AUTO_COMPACT_INPUT_TOKENS` | 输入 token 超过该值时自动压缩历史 |
 | `TOY_API_PROTOCOL` | 接口协议：`anthropic`（默认）、`openai` 或 `codex`（Codex App Server 网关） |
 | `TOY_CA_CERT` | 额外的 PEM CA 证书集合路径；CLI／GUI／Feishu API 通用，空／坏文件报错，保留主机名验证 |
 
 ## 6. 协议兼容
 
-Toy 默认使用 Anthropic Messages 协议（`/v1/messages`、SSE 流式事件），因此任何兼容该协议的服务或中转都可以直接接入；这仅涉及协议格式，与具体厂商无绑定关系。通过 `TOY_API_PROTOCOL` 也可切换到 OpenAI Chat Completions 或 Codex App Server 网关（`/v1/turn`），后者支持在网关侧保持会话上下文并回传工具调用。
+Toy 默认使用 Anthropic Messages 协议（`/v1/messages`、SSE 流式事件），因此任何兼容该协议的服务或中转都可以直接接入；这仅涉及协议格式，与具体厂商无绑定关系。通过 `TOY_API_PROTOCOL` 也可切换到 OpenAI Chat Completions 或 Codex App Server 网关（`/v2/context`、`/v2/turn`），后者支持在网关侧保持会话上下文并回传工具调用。
 
 ## 7. 常见问题
 

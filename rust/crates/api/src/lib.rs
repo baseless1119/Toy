@@ -6,7 +6,7 @@ mod sse;
 mod types;
 
 pub use client::{
-    read_base_url, AnthropicClient, ApiProtocol, AuthSource, MessageStream, ModelLimits,
+    read_base_url, AnthropicClient, ApiProtocol, AuthSource, MessageStream, ModelLimits, ModelProbe,
 };
 pub use error::ApiError;
 pub use sse::{parse_frame, SseParser};

@@ -20,9 +20,52 @@ rustyline = "15"
 runtime = { path = "../runtime" }
 serde_json = "1"
 sha2 = "0.10"
-# Maintained Tree-sitter highlighter; keep its complete built-in language set.
-lumis = "0.19.5"
-tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }
+# Maintained Tree-sitter highlighter with a practical everyday language set
+# (avoiding 100+ MB of rarely used grammars like SystemVerilog/F#/OCaml/Lean).
+lumis = { version = "0.19.5", default-features = false, features = [
+    "lang-bash",
+    "lang-c",
+    "lang-cmake",
+    "lang-cpp",
+    "lang-csharp",
+    "lang-css",
+    "lang-diff",
+    "lang-dockerfile",
+    "lang-go",
+    "lang-graphql",
+    "lang-hcl",
+    "lang-html",
+    "lang-ini",
+    "lang-java",
+    "lang-javascript",
+    "lang-json",
+    "lang-json5",
+    "lang-kotlin",
+    "lang-lua",
+    "lang-make",
+    "lang-markdown",
+    "lang-markdown-inline",
+    "lang-php",
+    "lang-powershell",
+    "lang-protobuf",
+    "lang-python",
+    "lang-regex",
+    "lang-ruby",
+    "lang-rust",
+    "lang-scala",
+    "lang-scss",
+    "lang-sql",
+    "lang-swift",
+    "lang-toml",
+    "lang-tsx",
+    "lang-typescript",
+    "lang-vue",
+    "lang-xml",
+    "lang-yaml",
+    "lang-zig",
+    "lang-zsh",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tools = { path = "../tools" }
 
 [lints]

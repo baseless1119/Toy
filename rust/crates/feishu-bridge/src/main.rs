@@ -96,14 +96,35 @@ async fn main() {
         })
     };
 
-    // 长连接客户端本身不带断线重连，这里外层循环负责 5 秒后重连。
+    // 长连接客户端本身不带断线重连，这里外层循环负责指数退避重连并响应 Ctrl+C 优雅退出。
+    let max_backoff = Duration::from_secs(30);
+    let mut backoff = Duration::from_secs(2);
     loop {
         logging::info("正在连接飞书长连接…");
-        if let Err(error) = ws::run(&app_id, &app_secret, on_message.clone()).await {
-            logging::error(&format!("飞书长连接异常：{error}"));
+        let started = std::time::Instant::now();
+        tokio::select! {
+            result = ws::run(&app_id, &app_secret, on_message.clone()) => {
+                if let Err(error) = result {
+                    logging::error(&format!("飞书长连接异常：{error}"));
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                logging::info("收到退出信号，正在停止飞书桥接…");
+                break;
+            }
         }
-        logging::info("5 秒后重连…");
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = Duration::from_secs(2);
+        }
+        logging::info(&format!("{} 秒后重连…", backoff.as_secs()));
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {}
+            _ = tokio::signal::ctrl_c() => {
+                logging::info("收到退出信号，正在停止飞书桥接…");
+                break;
+            }
+        }
+        backoff = (backoff * 2).min(max_backoff);
     }
 }
 

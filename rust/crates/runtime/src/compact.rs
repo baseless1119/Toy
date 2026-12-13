@@ -202,9 +202,20 @@ pub fn get_compact_continuation_message(
     suppress_follow_up_questions: bool,
     recent_messages_preserved: bool,
 ) -> String {
+    build_continuation_from_formatted(
+        &format_compact_summary(summary),
+        suppress_follow_up_questions,
+        recent_messages_preserved,
+    )
+}
+
+fn build_continuation_from_formatted(
+    formatted_summary: &str,
+    suppress_follow_up_questions: bool,
+    recent_messages_preserved: bool,
+) -> String {
     let mut base = format!(
-        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{}",
-        format_compact_summary(summary)
+        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{formatted_summary}"
     );
 
     if recent_messages_preserved {
@@ -256,7 +267,8 @@ fn compact_internal(
         _ => summarize_messages(removed),
     };
     let formatted_summary = format_compact_summary(&summary);
-    let continuation = get_compact_continuation_message(&summary, true, !preserved.is_empty());
+    let continuation =
+        build_continuation_from_formatted(&formatted_summary, true, !preserved.is_empty());
     let record = CompactionRecord {
         summary: summary.clone(),
         formatted_summary: formatted_summary.clone(),
@@ -501,14 +513,30 @@ fn extract_previous_summary(text: &str) -> String {
 /// 保留头部 `head` 字符与尾部剩余预算，中间用省略标记连接。
 /// 尾部优先保留错误信息、落盘路径等关键收尾内容。
 pub(crate) fn truncate_tail(content: &str, max_chars: usize, head: usize) -> String {
+    if content.len() <= max_chars {
+        return content.to_string();
+    }
     let total = content.chars().count();
     if total <= max_chars {
         return content.to_string();
     }
     let head = head.min(max_chars);
     let tail = max_chars - head;
-    let prefix: String = content.chars().take(head).collect();
-    let suffix: String = content.chars().skip(total.saturating_sub(tail)).collect();
+    let prefix_end = content
+        .char_indices()
+        .nth(head)
+        .map_or(content.len(), |(index, _)| index);
+    let suffix_start = if tail == 0 {
+        content.len()
+    } else {
+        content
+            .char_indices()
+            .rev()
+            .nth(tail - 1)
+            .map_or(0, |(index, _)| index)
+    };
+    let prefix = &content[..prefix_end];
+    let suffix = &content[suffix_start..];
     format!("{prefix}\n…[truncated {total} chars]…\n{suffix}")
 }
 
@@ -665,27 +693,26 @@ fn summarize_messages(messages: &[ConversationMessage]) -> String {
             .map(|item| format!("  - {item}")),
     );
     lines.push("- Key timeline:".to_string());
-    let timeline = messages
+    let non_system: Vec<&ConversationMessage> = messages
         .iter()
         .filter(|message| message.role != MessageRole::System)
-        .map(|message| {
-            let role = match message.role {
-                MessageRole::System => "system",
-                MessageRole::User => "user",
-                MessageRole::Assistant => "assistant",
-                MessageRole::Tool => "tool",
-            };
-            let content = message
-                .blocks
-                .iter()
-                .map(summarize_block)
-                .collect::<Vec<_>>()
-                .join(" | ");
-            format!("  - {role}: {content}")
-        })
-        .collect::<Vec<_>>();
-    let skip = timeline.len().saturating_sub(MAX_TIMELINE_ENTRIES);
-    lines.extend(timeline.into_iter().skip(skip));
+        .collect();
+    let skip = non_system.len().saturating_sub(MAX_TIMELINE_ENTRIES);
+    for message in &non_system[skip..] {
+        let role = match message.role {
+            MessageRole::System => "system",
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::Tool => "tool",
+        };
+        let content = message
+            .blocks
+            .iter()
+            .map(summarize_block)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        lines.push(format!("  - {role}: {content}"));
+    }
     lines.push("</summary>".to_string());
     let joined = lines.join("\n");
     if joined.chars().count() > MAX_SUMMARY_CHARS {

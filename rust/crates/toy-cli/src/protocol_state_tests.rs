@@ -3,15 +3,13 @@ use super::*;
 fn fixture_cli(root: &Path, url: String) -> LiveCli {
     let client = AnthropicRuntimeClient {
         mcp: None,
-        runtime: tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime"),
+        runtime: shared_cli_runtime().expect("runtime"),
         client: AnthropicClient::new("fixture-token").with_base_url(url),
         model: "fixture".into(),
         enable_tools: false,
         emit_output: false,
         allowed_tools: None,
+        cached_tools: Vec::new(),
     };
     LiveCli {
         model: "fixture".into(),

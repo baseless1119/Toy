@@ -21,17 +21,20 @@ impl log::Log for PlainLogger {
 
 /// 日志级别由环境变量 `TOY_LOG` 控制，默认 info，排查时可设为 debug。
 fn max_level() -> log::LevelFilter {
-    match std::env::var("TOY_LOG")
-        .unwrap_or_default()
-        .to_lowercase()
-        .as_str()
-    {
-        "trace" => log::LevelFilter::Trace,
-        "debug" => log::LevelFilter::Debug,
-        "warn" => log::LevelFilter::Warn,
-        "error" => log::LevelFilter::Error,
-        _ => log::LevelFilter::Info,
-    }
+    static LEVEL: std::sync::OnceLock<log::LevelFilter> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match std::env::var("TOY_LOG")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "trace" => log::LevelFilter::Trace,
+            "debug" => log::LevelFilter::Debug,
+            "warn" => log::LevelFilter::Warn,
+            "error" => log::LevelFilter::Error,
+            _ => log::LevelFilter::Info,
+        }
+    })
 }
 
 /// 安装全局日志器；重复调用无副作用。

@@ -301,31 +301,63 @@ fn gateway_tools(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
 }
 
 /// 对按 key 排序的紧凑 JSON 取 SHA-256，得到与网关约定的 64 位十六进制指纹。
+/// 直接流式写入摘要器，避免为整段历史克隆整棵 `serde_json::Value` 树及中间字节缓冲区。
 fn digest(value: &Value) -> String {
     use std::fmt::Write as _;
 
-    let bytes = serde_json::to_vec(&canonical(value)).expect("JSON values always serialize");
+    struct Sha256Writer(Sha256);
+
+    impl std::io::Write for Sha256Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn write_canonical(writer: &mut Sha256Writer, value: &Value) {
+        use std::io::Write as _;
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                let _ = writer.write_all(b"{");
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index > 0 {
+                        let _ = writer.write_all(b",");
+                    }
+                    let _ = serde_json::to_writer(&mut *writer, key);
+                    let _ = writer.write_all(b":");
+                    write_canonical(writer, &map[key]);
+                }
+                let _ = writer.write_all(b"}");
+            }
+            Value::Array(items) => {
+                let _ = writer.write_all(b"[");
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        let _ = writer.write_all(b",");
+                    }
+                    write_canonical(writer, item);
+                }
+                let _ = writer.write_all(b"]");
+            }
+            other => {
+                let _ = serde_json::to_writer(&mut *writer, other);
+            }
+        }
+    }
+
+    let mut hasher = Sha256Writer(Sha256::new());
+    write_canonical(&mut hasher, value);
     let mut fingerprint = String::with_capacity(64);
-    for byte in Sha256::digest(&bytes) {
+    for byte in hasher.0.finalize() {
         let _ = write!(fingerprint, "{byte:02x}");
     }
     fingerprint
-}
-
-fn canonical(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys = map.keys().map(String::as_str).collect::<Vec<_>>();
-            keys.sort_unstable();
-            let mut sorted = Map::new();
-            for key in keys {
-                sorted.insert(key.to_string(), canonical(&map[key]));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-        other => other.clone(),
-    }
 }
 
 #[derive(Debug, Deserialize)]

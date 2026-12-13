@@ -18,8 +18,14 @@ use crate::types::{
 };
 
 /// 把 Anthropic 请求转换为 `OpenAI` Chat Completions 请求体。
+#[cfg(test)]
 #[must_use]
 pub fn request_to_openai(request: &MessageRequest) -> Value {
+    request_to_openai_with_stream(request, request.stream)
+}
+
+#[must_use]
+pub(crate) fn request_to_openai_with_stream(request: &MessageRequest, stream: bool) -> Value {
     let mut messages = Vec::new();
     if let Some(system) = &request.system {
         let text = system_text(system);
@@ -69,7 +75,7 @@ pub fn request_to_openai(request: &MessageRequest) -> Value {
             },
         );
     }
-    if request.stream {
+    if stream {
         body.insert("stream".to_string(), json!(true));
     }
     if let Some(metadata) = &request.metadata {
@@ -292,7 +298,9 @@ impl OpenAiStreamTranslator {
             if let Some(delta) = choice.get("delta") {
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     if !text.is_empty() {
-                        events.extend(self.ensure_text_block());
+                        if let Some(start) = self.ensure_text_block() {
+                            events.push(start);
+                        }
                         events.push(StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
                             index: self.text_block.unwrap_or(0),
                             delta: ContentBlockDelta::TextDelta {
@@ -351,7 +359,13 @@ impl OpenAiStreamTranslator {
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.stop_reason = Some(reason.to_string());
-                events.extend(self.finish());
+                // Close content blocks immediately, but defer MessageDelta/MessageStop
+                // until `[DONE]` or stream EOF so trailing `include_usage` chunks are kept.
+                for index in std::mem::take(&mut self.open_blocks) {
+                    events.push(StreamEvent::ContentBlockStop(ContentBlockStopEvent {
+                        index,
+                    }));
+                }
             }
         }
 
@@ -392,20 +406,20 @@ impl OpenAiStreamTranslator {
         events
     }
 
-    fn ensure_text_block(&mut self) -> Vec<StreamEvent> {
+    fn ensure_text_block(&mut self) -> Option<StreamEvent> {
         if self.text_block.is_some() {
-            return Vec::new();
+            return None;
         }
         let index = self.next_index;
         self.next_index += 1;
         self.text_block = Some(index);
         self.open_blocks.push(index);
-        vec![StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+        Some(StreamEvent::ContentBlockStart(ContentBlockStartEvent {
             index,
             content_block: OutputContentBlock::Text {
                 text: String::new(),
             },
-        })]
+        }))
     }
 }
 
@@ -579,5 +593,34 @@ mod tests {
                 }
         )));
         assert!(translator.finish().is_empty(), "finish 只能输出一次");
+    }
+
+    #[test]
+    fn stream_preserves_trailing_usage_chunk_after_finish_reason() {
+        let mut translator = OpenAiStreamTranslator::default();
+        let mut events = Vec::new();
+        events.extend(
+            translator
+                .push(r#"{"choices":[{"index":0,"delta":{"content":"Hi"}}]}"#)
+                .expect("text"),
+        );
+        events.extend(
+            translator
+                .push(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#)
+                .expect("finish_reason"),
+        );
+        events.extend(
+            translator
+                .push(r#"{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#)
+                .expect("trailing usage"),
+        );
+        events.extend(translator.push("[DONE]").expect("done"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::MessageDelta(delta)
+                if delta.delta.stop_reason.as_deref() == Some("end_turn")
+                    && delta.usage.input_tokens == 42
+                    && delta.usage.output_tokens == 7
+        )));
     }
 }

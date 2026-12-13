@@ -1,20 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use api::{
-    read_base_url, AnthropicClient, CacheControl, ContentBlockDelta, InputContentBlock,
-    InputMessage, MessageRequest, MessageResponse, OutputContentBlock,
-    StreamEvent as ApiStreamEvent, SystemPrompt, SystemPromptBlock, ToolChoice, ToolDefinition,
-    ToolResultContentBlock,
+    read_base_url, AnthropicClient, ContentBlockDelta, InputContentBlock, InputMessage,
+    MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent,
+    SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 use reqwest::blocking::Client;
 use runtime::{
-    edit_file, execute_bash, glob_search, grep_search, load_system_prompt_with_extra_sections,
-    read_file, write_file, ApiClient, ApiRequest, AssistantEvent, BashCommandInput, ContentBlock,
-    ConversationMessage, ConversationRuntime, GrepSearchInput, MessageRole, PermissionMode,
-    PermissionPolicy, RuntimeError, Session, TokenUsage, ToolError, ToolExecutor,
+    edit_file, edit_file_in, execute_bash, execute_bash_with_context, glob_search, glob_search_in,
+    grep_search, grep_search_in, load_system_prompt_with_extra_sections, read_file, read_file_in,
+    write_file, write_file_in, ApiClient, ApiRequest, AssistantEvent, BashCommandInput,
+    ContentBlock, ConversationMessage, ConversationRuntime, GrepSearchInput, MessageRole,
+    PermissionMode, PermissionPolicy, RuntimeError, Session, TokenUsage, ToolError, ToolExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -217,9 +218,33 @@ pub struct ToolSpec {
     pub required_permission: PermissionMode,
 }
 
+fn shared_tools_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("toy-tools-io")
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn mvp_tool_specs() -> Vec<ToolSpec> {
+    mvp_tool_specs_cached().to_vec()
+}
+
+fn mvp_tool_specs_cached() -> &'static [ToolSpec] {
+    static SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    SPECS.get_or_init(build_mvp_tool_specs).as_slice()
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_mvp_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "bash",
@@ -576,16 +601,17 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
 /// `ToolExecutor` loop call MCP tools without creating a second execution path.
 pub struct McpToolExecutor {
     manager: runtime::McpServerManager,
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
 }
 
 impl McpToolExecutor {
     pub fn new(manager: runtime::McpServerManager) -> Result<Self, ToolError> {
-        let runtime = tokio::runtime::Runtime::new()
+        let runtime = shared_tools_runtime()
             .map_err(|error| ToolError::new(format!("failed to create MCP runtime: {error}")))?;
         Ok(Self { manager, runtime })
     }
 
+    #[must_use]
     pub fn into_manager(self) -> runtime::McpServerManager {
         self.manager
     }
@@ -747,16 +773,71 @@ pub fn mcp_tool_definitions(tools: &[runtime::ManagedMcpTool]) -> Vec<ToolDefini
 pub fn api_tool_definitions(allowed: Option<&[String]>) -> Vec<ToolDefinition> {
     let registry = ToolRegistry::builtin();
     let allowed_names = registry.allowed_names(allowed);
-    mvp_tool_specs()
-        .into_iter()
+    mvp_tool_specs_cached()
+        .iter()
         .filter(|spec| allowed_names.iter().any(|name| name == spec.name))
         .map(|spec| ToolDefinition {
             name: spec.name.to_string(),
             description: Some(spec.description.to_string()),
-            input_schema: spec.input_schema,
+            input_schema: spec.input_schema.clone(),
             cache_control: None,
         })
         .collect()
+}
+
+/// Executes tools that do not rely on process-wide `std::env::current_dir()`
+/// directly against an explicit `cwd`, avoiding `PROJECT_EXECUTION` locking
+/// and `set_current_dir` mutations. Returns `None` for legacy cwd-dependent tools.
+pub fn execute_tool_in_cwd(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+) -> Option<Result<String, String>> {
+    match name {
+        "read_file" => Some(from_value::<ReadFileInput>(input).and_then(|input| {
+            to_pretty_json(
+                read_file_in(cwd, &input.path, input.offset, input.limit).map_err(io_to_string)?,
+            )
+        })),
+        "write_file" => Some(from_value::<WriteFileInput>(input).and_then(|input| {
+            to_pretty_json(write_file_in(cwd, &input.path, &input.content).map_err(io_to_string)?)
+        })),
+        "edit_file" => Some(from_value::<EditFileInput>(input).and_then(|input| {
+            to_pretty_json(
+                edit_file_in(
+                    cwd,
+                    &input.path,
+                    &input.old_string,
+                    &input.new_string,
+                    input.replace_all.unwrap_or(false),
+                )
+                .map_err(io_to_string)?,
+            )
+        })),
+        "glob_search" => Some(from_value::<GlobSearchInputValue>(input).and_then(|input| {
+            to_pretty_json(
+                glob_search_in(cwd, &input.pattern, input.path.as_deref()).map_err(io_to_string)?,
+            )
+        })),
+        "grep_search" => {
+            Some(from_value::<GrepSearchInput>(input).and_then(|input| {
+                to_pretty_json(grep_search_in(cwd, &input).map_err(io_to_string)?)
+            }))
+        }
+        "WebFetch" => Some(from_value::<WebFetchInput>(input).and_then(run_web_fetch)),
+        "WebSearch" => Some(from_value::<WebSearchInput>(input).and_then(run_web_search)),
+        "TodoWrite" => Some(from_value::<TodoWriteInput>(input).and_then(run_todo_write)),
+        "SubmitPlan" => Some(Err(
+            "SubmitPlan 只在 toy GUI 中可用：需要用户在界面批准执行计划".into(),
+        )),
+        "ToolSearch" => Some(from_value::<ToolSearchInput>(input).and_then(run_tool_search)),
+        "Sleep" => Some(from_value::<SleepInput>(input).and_then(run_sleep)),
+        "SendUserMessage" | "Brief" => Some(from_value::<BriefInput>(input).and_then(run_brief)),
+        "StructuredOutput" => {
+            Some(from_value::<StructuredOutputInput>(input).and_then(run_structured_output))
+        }
+        _ => None,
+    }
 }
 
 /// Executes against the host retained by this session, and propagates that
@@ -807,7 +888,7 @@ pub fn execute_tool(name: &str, input: &Value) -> Result<String, String> {
 }
 
 fn from_value<T: for<'de> Deserialize<'de>>(input: &Value) -> Result<T, String> {
-    serde_json::from_value(input.clone()).map_err(|error| error.to_string())
+    T::deserialize(input).map_err(|error| error.to_string())
 }
 
 fn run_bash(input: BashCommandInput) -> Result<String, String> {
@@ -1410,7 +1491,12 @@ fn summarize_web_fetch(
     content_type: &str,
 ) -> String {
     let lower_prompt = prompt.to_lowercase();
-    let compact = collapse_whitespace(content);
+    let compact: std::borrow::Cow<'_, str> = if content_type.contains("html") {
+        // `html_to_text` already collapsed whitespace.
+        std::borrow::Cow::Borrowed(content)
+    } else {
+        std::borrow::Cow::Owned(collapse_whitespace(content))
+    };
 
     let detail = if lower_prompt.contains("title") {
         extract_title(content, raw_body, content_type).map_or_else(
@@ -1429,9 +1515,12 @@ fn summarize_web_fetch(
 
 fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<String> {
     if content_type.contains("html") {
-        let lowered = raw_body.to_lowercase();
-        if let Some(start) = lowered.find("<title>") {
-            let after = start + "<title>".len();
+        // ASCII-only lowercasing preserves 1:1 byte offsets with `raw_body`,
+        // avoiding UTF-8 char-boundary panics on case-expanding non-ASCII chars.
+        let lowered = raw_body.to_ascii_lowercase();
+        if let Some(start) = lowered.find("<title") {
+            let tag_end = lowered[start..].find('>')?;
+            let after = start + tag_end + 1;
             if let Some(end_rel) = lowered[after..].find("</title>") {
                 let title =
                     collapse_whitespace(&decode_html_entities(&raw_body[after..after + end_rel]));
@@ -1451,12 +1540,38 @@ fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<St
     None
 }
 
+fn strip_html_tag_blocks(html: &str, tag: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    if !lower.contains(&open) {
+        return html.to_owned();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find(&open) {
+        let start = cursor + rel_start;
+        out.push_str(&html[cursor..start]);
+        let search_from = start + open.len();
+        if let Some(rel_end) = lower[search_from..].find(&close) {
+            cursor = search_from + rel_end + close.len();
+        } else {
+            cursor = html.len();
+            break;
+        }
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
 fn html_to_text(html: &str) -> String {
-    let mut text = String::with_capacity(html.len());
+    let no_script = strip_html_tag_blocks(html, "script");
+    let cleaned = strip_html_tag_blocks(&no_script, "style");
+    let mut text = String::with_capacity(cleaned.len());
     let mut in_tag = false;
     let mut previous_was_space = false;
 
-    for ch in html.chars() {
+    for ch in cleaned.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
@@ -1482,13 +1597,40 @@ fn html_to_text(html: &str) -> String {
 }
 
 fn decode_html_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &input[i..];
+            if let Some((entity_len, replacement)) = if rest.starts_with("&amp;") {
+                Some((5, '&'))
+            } else if rest.starts_with("&lt;") {
+                Some((4, '<'))
+            } else if rest.starts_with("&gt;") {
+                Some((4, '>'))
+            } else if rest.starts_with("&quot;") {
+                Some((6, '"'))
+            } else if rest.starts_with("&#39;") {
+                Some((5, '\''))
+            } else if rest.starts_with("&nbsp;") {
+                Some((6, ' '))
+            } else {
+                None
+            } {
+                out.push(replacement);
+                i += entity_len;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -1966,7 +2108,7 @@ fn build_agent_runtime(
     let allowed_tools = job.allowed_tools.clone();
     let mut api_client = if let Some(backend) = &job.backend {
         AnthropicRuntimeClient {
-            runtime: tokio::runtime::Runtime::new().map_err(|error| error.to_string())?,
+            runtime: shared_tools_runtime()?,
             client: backend.client.clone(),
             model,
             max_tokens: backend.max_tokens,
@@ -2165,7 +2307,7 @@ fn format_agent_terminal_output(status: &str, result: Option<&str>, error: Optio
 struct AnthropicRuntimeClient {
     mcp: Option<mcp_host::McpHostHandle>,
     max_tokens: u32,
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
     client: AnthropicClient,
     model: String,
     allowed_tools: BTreeSet<String>,
@@ -2177,7 +2319,7 @@ impl AnthropicRuntimeClient {
             .map_err(|error| error.to_string())?
             .with_base_url(read_base_url());
         Ok(Self {
-            runtime: tokio::runtime::Runtime::new().map_err(|error| error.to_string())?,
+            runtime: shared_tools_runtime()?,
             client,
             model,
             max_tokens: 32_000,
@@ -2214,12 +2356,7 @@ impl ApiClient for AnthropicRuntimeClient {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
             messages: convert_messages(&request.messages),
-            system: (!request.system_prompt.is_empty()).then(|| {
-                SystemPrompt::Blocks(vec![SystemPromptBlock::text(
-                    request.system_prompt.join("\n\n"),
-                )
-                .with_cache_control(CacheControl::ephemeral())])
-            }),
+            system: SystemPrompt::from_sections(&request.system_prompt),
             tools: (!tools.is_empty()).then_some(tools),
             tool_choice: (!self.allowed_tools.is_empty()).then_some(ToolChoice::Auto),
             stream: true,
@@ -2335,7 +2472,75 @@ impl SubagentToolExecutor {
     }
 }
 
+struct SubagentCwdGuard(PathBuf);
+
+impl Drop for SubagentCwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 impl ToolExecutor for SubagentToolExecutor {
+    fn supports_parallel_read_only(&self) -> bool {
+        true
+    }
+
+    fn execute_read_only_batch(
+        &mut self,
+        calls: &[(&str, &str)],
+        context: &runtime::RunContext,
+    ) -> Vec<runtime::ToolResult> {
+        const MAX_PARALLEL_READ_ONLY: usize = 8;
+        let allowed = &self.allowed_tools;
+        let cwd = context.cwd();
+        let mut results = Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(MAX_PARALLEL_READ_ONLY) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&(tool_name, input)| {
+                        scope.spawn(move || {
+                            let started = Instant::now();
+                            if context.is_cancelled() {
+                                let mut res = runtime::ToolResult::error("cancelled");
+                                res.timed_out = context.is_timed_out();
+                                res.cancelled = !res.timed_out;
+                                return res;
+                            }
+                            if !allowed.contains(tool_name) {
+                                return runtime::ToolResult::error(format!(
+                                    "tool `{tool_name}` is not enabled for this sub-agent"
+                                ));
+                            }
+                            let res = serde_json::from_str::<Value>(input)
+                                .map_err(|error| format!("invalid tool input JSON: {error}"))
+                                .and_then(|value| {
+                                    execute_tool_in_cwd(cwd, tool_name, &value).unwrap_or_else(
+                                        || Err(format!("unsupported read-only tool: {tool_name}")),
+                                    )
+                                });
+                            let mut structured = match res {
+                                Ok(output) => runtime::ToolResult::success(output),
+                                Err(error) => runtime::ToolResult::error(error),
+                            };
+                            structured.duration_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            structured
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    results.push(
+                        handle.join().unwrap_or_else(|_| {
+                            runtime::ToolResult::error("read-only tool panicked")
+                        }),
+                    );
+                }
+            });
+        }
+        results
+    }
+
     fn execute_with_context(
         &mut self,
         tool_name: &str,
@@ -2349,12 +2554,31 @@ impl ToolExecutor for SubagentToolExecutor {
         {
             return result.map_err(ToolError::new);
         }
+        if !self.allowed_tools.contains(tool_name) {
+            return Err(ToolError::new(format!(
+                "tool `{tool_name}` is not enabled for this sub-agent"
+            )));
+        }
+        let value: Value = serde_json::from_str(input)
+            .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        if tool_name == "bash" {
+            let command: BashCommandInput = from_value(&value).map_err(ToolError::new)?;
+            let output = execute_bash_with_context(command, context)
+                .map_err(|error| ToolError::new(error.to_string()))?;
+            return to_pretty_json(output).map_err(ToolError::new);
+        }
+        if let Some(result) = execute_tool_in_cwd(context.cwd(), tool_name, &value) {
+            return result.map_err(ToolError::new);
+        }
         let _guard = cancellable_project_lock(|| context.is_cancelled())?;
         let previous_dir =
             std::env::current_dir().map_err(|error| ToolError::new(error.to_string()))?;
         std::env::set_current_dir(context.cwd())
             .map_err(|error| ToolError::new(error.to_string()))?;
-        let result = self.execute(tool_name, input);
+        let cwd_guard = SubagentCwdGuard(previous_dir.clone());
+        let result =
+            execute_tool_with_mcp(tool_name, &value, self.mcp.as_ref()).map_err(ToolError::new);
+        std::mem::forget(cwd_guard);
         std::env::set_current_dir(previous_dir)
             .map_err(|error| ToolError::new(format!("restore working directory: {error}")))?;
         result
@@ -2988,8 +3212,8 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
     let started = Instant::now();
     let mut command = Command::new(runtime.program);
     command.args(runtime.args).arg(&input.code);
-    let output = run_command_with_timeout(command, input.timeout_ms)
-        .map_err(|error| error.to_string())?;
+    let output =
+        run_command_with_timeout(command, input.timeout_ms).map_err(|error| error.to_string())?;
     if output.timed_out {
         return Err(format!(
             "REPL execution exceeded timeout of {} ms",
@@ -5375,5 +5599,25 @@ printf 'pwsh:%s' "$1"
             super::run_command_with_timeout(noisy, Some(10_000)).expect("noisy command");
         assert!(!noisy_out.timed_out);
         assert!(noisy_out.stdout.len() >= 131_072);
+    }
+
+    #[test]
+    fn html_helpers_handle_non_ascii_case_expansion_and_strip_scripts() {
+        // Turkish capital dotted I (`İ`, 2 bytes) expands to 3 bytes under Unicode `to_lowercase()`,
+        // which used to panic when slicing `html` using byte offsets from the lowercased string.
+        let html = "<html><head><meta content=\"İstanbul\"><TITLE>Café &amp; Tea</TITLE>\
+            <style>body { color: red; }</style>\
+            <script>var secret = \"<p>hidden</p>\";</script>\
+            </head><body><h1>Hello &lt;World&gt;</h1><p>Line &nbsp; one</p></body></html>";
+        let text = super::html_to_text(html);
+        assert_eq!(
+            super::extract_title(&text, html, "text/html; charset=utf-8").as_deref(),
+            Some("Café & Tea")
+        );
+        assert!(text.contains("Hello <World>"));
+        assert!(text.contains("Line one"));
+        assert!(!text.contains("color: red"));
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("hidden"));
     }
 }

@@ -85,7 +85,7 @@ pub fn model_key(endpoint: &str, url: &str, model: &str) -> String {
 }
 
 /// 用户自定义的服务预设，可以保存多套不同的接口配置。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomPreset {
     pub additional_models: String,
@@ -103,6 +103,30 @@ pub struct CustomPreset {
     pub endpoint_kind: EndpointKind,
     /// 反代用于区分客户端的稳定标识，留空时使用系统用户名。
     pub client_id: String,
+}
+
+impl std::fmt::Debug for CustomPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomPreset")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field(
+                "token",
+                if self.token.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("token_kind", &self.token_kind)
+            .field("protocol", &self.protocol)
+            .field("endpoint_kind", &self.endpoint_kind)
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("no_proxy", &self.no_proxy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CustomPreset {
@@ -125,7 +149,7 @@ impl Default for CustomPreset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)] // Independent persisted switches, not mutually exclusive states.
 pub struct Settings {
@@ -206,6 +230,29 @@ impl Default for TokenKind {
     }
 }
 
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("active_endpoint", &self.active_endpoint)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field(
+                "token",
+                if self.token.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("token_kind", &self.token_kind)
+            .field("protocol", &self.protocol)
+            .field("endpoint_kind", &self.endpoint_kind)
+            .field("permission_mode", &self.permission_mode)
+            .field("custom_presets", &self.custom_presets)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self::from_env()
@@ -223,18 +270,59 @@ impl Settings {
             .cloned()
             .unwrap_or_default()
     }
-    pub fn load() -> Self {
+    /// Load persisted GUI settings while distinguishing missing files from I/O
+    /// or JSON corruption errors. Corrupted files are backed up beside the
+    /// config file and fall back to `PermissionMode::Prompt` instead of wide
+    /// permissions so user presets and tokens are never silently wiped.
+    pub fn load_with_report() -> (Self, Option<String>) {
         let Some(path) = config_path() else {
-            return Self::from_env();
+            return (Self::from_env(), None);
         };
-        let Ok(contents) = fs::read_to_string(&path) else {
-            return Self::from_env();
-        };
-        let mut settings: Self =
-            serde_json::from_str(&contents).unwrap_or_else(|_| Self::from_env());
-        // 注入文件固定使用默认位置，忽略旧配置里可能存在的自定义路径。
-        settings.inject_file = default_inject_file();
+        Self::load_from_path(&path)
+    }
+
+    fn safe_fallback() -> Self {
+        let mut settings = Self::from_env();
+        settings.permission_mode = runtime::PermissionMode::Prompt;
         settings
+    }
+
+    fn load_from_path(path: &std::path::Path) -> (Self, Option<String>) {
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::from_env(), None);
+            }
+            Err(error) => {
+                return (
+                    Self::safe_fallback(),
+                    Some(format!(
+                        "读取配置文件 {} 失败：{error}；已暂用默认配置（每次确认权限），请检查文件权限或占用状态。",
+                        path.display()
+                    )),
+                );
+            }
+        };
+        match serde_json::from_str::<Self>(&contents) {
+            Ok(mut settings) => {
+                // 注入文件固定使用默认位置，忽略旧配置里可能存在的自定义路径。
+                settings.inject_file = default_inject_file();
+                (settings, None)
+            }
+            Err(error) => {
+                let backup_note = backup_corrupt_settings(path).map_or_else(
+                    |backup_error| format!("（备份原文件失败：{backup_error}）"),
+                    |backup_path| format!("，原文件已备份至 {}", backup_path.display()),
+                );
+                (
+                    Self::safe_fallback(),
+                    Some(format!(
+                        "配置文件 {} 已损坏（{error}）{backup_note}；已暂用安全默认配置（每次确认权限）。",
+                        path.display()
+                    )),
+                )
+            }
+        }
     }
 
     fn from_env() -> Self {
@@ -280,8 +368,13 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = config_path().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        self.save_to_path(&path)
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let parent = path
             .parent()
             .ok_or_else(|| "无法定位配置目录".to_string())?;
@@ -289,16 +382,24 @@ impl Settings {
         let contents = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp_path = parent.join(format!(".gui.{}.{seq}.json.tmp", std::process::id()));
-        if let Err(error) = fs::write(&temp_path, contents) {
+        let write_result = (|| -> std::io::Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp_path)?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
             let _ = fs::remove_file(&temp_path);
             return Err(error.to_string());
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
-        }
-        if let Err(error) = fs::rename(&temp_path, &path) {
+        if let Err(error) = fs::rename(&temp_path, path) {
             let _ = fs::remove_file(&temp_path);
             return Err(error.to_string());
         }
@@ -359,6 +460,19 @@ impl Settings {
 
 pub fn config_path() -> Option<PathBuf> {
     runtime::home_dir().map(|home| home.join(".toy").join("gui.json"))
+}
+
+fn backup_corrupt_settings(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let file_name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("gui.json");
+    let backup = path.with_file_name(format!("{file_name}.corrupt.{secs}.bak"));
+    fs::copy(path, &backup)?;
+    Ok(backup)
 }
 
 pub struct Preset {
@@ -551,5 +665,56 @@ mod tests {
         assert_eq!(settings.custom_presets[0].protocol, ApiProtocol::OpenAi);
         assert_eq!(settings.custom_presets[0].user_agent, "OpenCode/1.0.0");
         assert_eq!(settings.custom_presets[1].protocol, ApiProtocol::Anthropic);
+    }
+
+    #[test]
+    fn corrupt_settings_file_is_backed_up_and_falls_back_to_prompt_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+        let (loaded, warning) = Settings::load_from_path(&path);
+        assert_eq!(loaded.permission_mode, runtime::PermissionMode::Prompt);
+        let warning = warning.expect("corrupt config should report warning");
+        assert!(warning.contains("已损坏"), "unexpected warning: {warning}");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("gui.json.corrupt.")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "{not valid json"
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_tokens_and_save_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui.json");
+        let mut settings = Settings {
+            token: "super-secret-token".into(),
+            ..Settings::default()
+        };
+        settings.custom_presets.push(super::CustomPreset {
+            name: "Private".into(),
+            token: "preset-secret-token".into(),
+            ..super::CustomPreset::default()
+        });
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains("super-secret-token"));
+        assert!(!debug.contains("preset-secret-token"));
+        assert!(debug.contains("[REDACTED]"));
+
+        settings.save_to_path(&path).unwrap();
+        let (reloaded, warning) = Settings::load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(reloaded.token, "super-secret-token");
+        assert_eq!(reloaded.custom_presets[0].token, "preset-secret-token");
     }
 }

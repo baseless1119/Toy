@@ -5,7 +5,8 @@
 //! 导致整条事件反序列化失败（`Failed to handle event: invalid type: null`）。
 //! 这里只实现接收消息所需的最小协议：取接入点、收 protobuf 帧、回 ack、发心跳。
 
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -28,6 +29,33 @@ const ENDPOINT_URL: &str = "https://open.feishu.cn//callback/ws/endpoint";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 空闲检查间隔。
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SEEN_EVENT_IDS: usize = 1024;
+
+#[derive(Default)]
+struct EventDeduper {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl EventDeduper {
+    fn mark_if_new(&mut self, event_id: &str) -> bool {
+        if event_id.is_empty() {
+            return true;
+        }
+        if !self.seen.insert(event_id.to_owned()) {
+            return false;
+        }
+        self.order.push_back(event_id.to_owned());
+        while self.order.len() > MAX_SEEN_EVENT_IDS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+}
 
 /// 收到的一条用户消息。
 #[derive(Debug, Clone)]
@@ -69,6 +97,7 @@ struct EventEnvelope {
 
 #[derive(Deserialize)]
 struct EventHeader {
+    event_id: Option<String>,
     event_type: Option<String>,
 }
 
@@ -120,21 +149,30 @@ async fn run_connection(
         .into_client_request()
         .map_err(|error| format!("连接地址无效：{error}"))?;
     let connector = if request.uri().scheme_str() == Some("wss") {
-        Some(Connector::Rustls(Arc::new(
-            native_tls_config().map_err(|error| format!("加载本机证书失败：{error}"))?,
-        )))
+        let tls_config = tokio::task::spawn_blocking(native_tls_config)
+            .await
+            .map_err(|error| format!("加载本机证书任务失败：{error}"))?
+            .map_err(|error| format!("加载本机证书失败：{error}"))?;
+        Some(Connector::Rustls(Arc::new(tls_config)))
     } else {
         None
     };
-    let (socket, _) = connect_async_tls_with_config(request, None, false, connector)
-        .await
-        .map_err(|error| format!("连接长连接失败：{error}"))?;
+    let (socket, _) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_async_tls_with_config(request, None, false, connector),
+    )
+    .await
+    .map_err(|_| "连接长连接超时".to_string())?
+    .map_err(|error| format!("连接长连接失败：{error}"))?;
     logging::info("飞书长连接已建立");
 
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(connection.ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut check = tokio::time::interval(CHECK_INTERVAL);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_inbound = Instant::now();
+    let mut deduper = EventDeduper::default();
 
     loop {
         tokio::select! {
@@ -159,11 +197,15 @@ async fn run_connection(
                     value: "0".to_string(),
                 });
                 response.payload = Some(br#"{"code":200,"headers":{},"data":[]}"#.to_vec());
-                sink.send(Message::Binary(response.encode_to_vec().into()))
-                    .await
-                    .map_err(|error| format!("回复 ack 失败：{error}"))?;
+                tokio::time::timeout(
+                    SEND_TIMEOUT,
+                    sink.send(Message::Binary(response.encode_to_vec().into())),
+                )
+                .await
+                .map_err(|_| "回复 ack 超时".to_string())?
+                .map_err(|error| format!("回复 ack 失败：{error}"))?;
                 if let Some(payload) = frame.payload.as_deref() {
-                    dispatch(payload, on_message.as_ref());
+                    dispatch(payload, &mut deduper, on_message.as_ref());
                 }
             }
             _ = ping.tick() => {
@@ -181,9 +223,13 @@ async fn run_connection(
                     payload: None,
                     log_id_new: None,
                 };
-                sink.send(Message::Binary(frame.encode_to_vec().into()))
-                    .await
-                    .map_err(|error| format!("发送心跳失败：{error}"))?;
+                tokio::time::timeout(
+                    SEND_TIMEOUT,
+                    sink.send(Message::Binary(frame.encode_to_vec().into())),
+                )
+                .await
+                .map_err(|_| "发送心跳超时".to_string())?
+                .map_err(|error| format!("发送心跳失败：{error}"))?;
             }
             _ = check.tick() => {
                 if last_inbound.elapsed() > IDLE_TIMEOUT {
@@ -194,8 +240,19 @@ async fn run_connection(
     }
 }
 
+fn endpoint_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 async fn fetch_endpoint(app_id: &str, app_secret: &str) -> Result<Connection, String> {
-    let response = reqwest::Client::new()
+    let response = endpoint_http_client()
         .post(ENDPOINT_URL)
         .header("locale", "zh")
         .json(&json!({ "AppID": app_id, "AppSecret": app_secret }))
@@ -244,7 +301,11 @@ fn header_value(frame: &Frame, key: &str) -> Option<String> {
 }
 
 /// 把事件载荷解析成我们自己的结构，缺字段时按空值处理。
-fn dispatch(payload: &[u8], on_message: &(dyn Fn(IncomingMessage) + Send + Sync)) {
+fn dispatch(
+    payload: &[u8],
+    deduper: &mut EventDeduper,
+    on_message: &(dyn Fn(IncomingMessage) + Send + Sync),
+) {
     let envelope = match serde_json::from_slice::<EventEnvelope>(payload) {
         Ok(value) => value,
         Err(error) => {
@@ -252,6 +313,16 @@ fn dispatch(payload: &[u8], on_message: &(dyn Fn(IncomingMessage) + Send + Sync)
             return;
         }
     };
+    if let Some(event_id) = envelope
+        .header
+        .as_ref()
+        .and_then(|header| header.event_id.as_deref())
+    {
+        if !deduper.mark_if_new(event_id) {
+            logging::info(&format!("忽略重复事件 {event_id}"));
+            return;
+        }
+    }
     let event_type = envelope
         .header
         .as_ref()

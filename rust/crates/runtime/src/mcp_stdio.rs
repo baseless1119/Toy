@@ -704,6 +704,7 @@ impl McpStdioProcess {
     }
 
     pub async fn read_frame(&mut self) -> io::Result<Vec<u8>> {
+        const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
         let mut content_length = None;
         loop {
             let mut line = String::new();
@@ -714,15 +715,23 @@ impl McpStdioProcess {
                     "MCP stdio stream closed while reading headers",
                 ));
             }
-            if line == "\r\n" {
+            if line == "\r\n" || line == "\n" {
                 break;
             }
-            if let Some(value) = line.strip_prefix("Content-Length:") {
-                let parsed = value
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                content_length = Some(parsed);
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    let parsed = value
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    if parsed > MAX_MCP_FRAME_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("MCP frame exceeds {MAX_MCP_FRAME_BYTES} byte limit"),
+                        ));
+                    }
+                    content_length = Some(parsed);
+                }
             }
         }
 

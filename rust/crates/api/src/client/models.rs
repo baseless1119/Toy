@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::error::ApiError;
+
 use super::{AnthropicClient, ApiProtocol, ANTHROPIC_VERSION};
 
 const MAX_METADATA_BYTES: usize = 1_048_576;
@@ -11,6 +13,15 @@ const MAX_METADATA_BYTES: usize = 1_048_576;
 pub struct ModelLimits {
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
+}
+
+/// Outcome of probing `/models` endpoints for connectivity and capacity metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelProbe {
+    /// At least one `/models` route returned HTTP 2xx.
+    Limits(ModelLimits),
+    /// Server responded over HTTP(S), but does not expose `/models` (e.g., 404/405/501).
+    UnsupportedEndpoint(u16),
 }
 
 impl AnthropicClient {
@@ -25,17 +36,28 @@ impl AnthropicClient {
     /// Context and output are separate limits; an output cap is never used as
     /// the model's context window. Unsupported metadata stays unknown.
     pub async fn model_limits(&self, model: &str) -> ModelLimits {
-        tokio::time::timeout(Duration::from_secs(5), self.lookup_model_limits(model))
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        match self.probe_model_limits(model).await {
+            Ok(ModelProbe::Limits(limits)) => limits,
+            Ok(ModelProbe::UnsupportedEndpoint(_)) | Err(_) => ModelLimits::default(),
+        }
     }
 
-    async fn lookup_model_limits(&self, model: &str) -> Option<ModelLimits> {
-        if model.trim().is_empty() {
-            return None;
-        }
+    /// Probe `/models` reachability and return explicit errors for invalid URLs,
+    /// transport/TLS failures, auth rejections, and 5xx server failures.
+    pub async fn probe_model_limits(&self, model: &str) -> Result<ModelProbe, ApiError> {
+        tokio::time::timeout(Duration::from_secs(5), self.lookup_model_probe(model))
+            .await
+            .map_err(|_| {
+                ApiError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "model metadata request timed out after 5s",
+                ))
+            })?
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn lookup_model_probe(&self, model: &str) -> Result<ModelProbe, ApiError> {
+        let model = model.trim();
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2))
@@ -46,13 +68,21 @@ impl AnthropicClient {
         for certificate in &self.ca_certificates {
             builder = builder.add_root_certificate(certificate.clone());
         }
-        let http = builder.build().ok()?;
-        let mut list_url = reqwest::Url::parse(self.base_url.trim()).ok()?;
+        let http = builder.build()?;
+        let mut list_url = reqwest::Url::parse(self.base_url.trim()).map_err(|error| {
+            ApiError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid base url: {error}"),
+            ))
+        })?;
         if !matches!(list_url.scheme(), "http" | "https")
             || !list_url.username().is_empty()
             || list_url.password().is_some()
         {
-            return None;
+            return Err(ApiError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "base url must be http or https without embedded credentials",
+            )));
         }
         list_url.set_query(None);
         list_url.set_fragment(None);
@@ -65,12 +95,28 @@ impl AnthropicClient {
             ApiProtocol::Anthropic | ApiProtocol::OpenAi => format!("{base_path}/models"),
         };
         list_url.set_path(&path);
-        let mut detail_url = list_url.clone();
-        detail_url.path_segments_mut().ok()?.push(model.trim());
+        let mut urls = Vec::with_capacity(2);
+        if !model.is_empty() {
+            let mut detail_url = list_url.clone();
+            let pushed = if let Ok(mut segments) = detail_url.path_segments_mut() {
+                segments.push(model);
+                true
+            } else {
+                false
+            };
+            if pushed {
+                urls.push(detail_url);
+            }
+        }
+        urls.push(list_url);
         // Detail routes avoid pagination. Many compatibility servers only
         // implement the list route, so fall back to that exact same endpoint.
         let mut result = ModelLimits::default();
-        for url in [detail_url, list_url] {
+        let mut saw_success = false;
+        let mut unsupported_status: Option<u16> = None;
+        let mut last_api_error: Option<ApiError> = None;
+        let mut last_transport_error: Option<ApiError> = None;
+        for url in urls {
             let request = http.get(url).header("accept", "application/json");
             let request = match self.protocol {
                 ApiProtocol::Anthropic => self
@@ -84,35 +130,73 @@ impl AnthropicClient {
                 Some(agent) => request.header("user-agent", agent),
                 None => request,
             };
-            let Ok(mut response) = request.send().await else {
-                continue;
+            let mut response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    last_transport_error = Some(ApiError::from(error));
+                    continue;
+                }
             };
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|size| size > MAX_METADATA_BYTES as u64)
+            let status = response.status();
+            if !status.is_success() {
+                if matches!(status.as_u16(), 404 | 405 | 501) {
+                    unsupported_status = Some(status.as_u16());
+                } else {
+                    last_api_error = Some(ApiError::Api {
+                        status,
+                        error_type: None,
+                        message: None,
+                        body: format!("HTTP {}", status.as_u16()),
+                        retryable: status.is_server_error() || status.as_u16() == 429,
+                    });
+                }
+                continue;
+            }
+            saw_success = true;
+            if response
+                .content_length()
+                .is_some_and(|size| size > MAX_METADATA_BYTES as u64)
             {
                 continue;
             }
             let mut body = Vec::new();
+            let mut oversized = false;
             while let Ok(Some(chunk)) = response.chunk().await {
                 if body.len().saturating_add(chunk.len()) > MAX_METADATA_BYTES {
-                    return None;
+                    oversized = true;
+                    break;
                 }
                 body.extend_from_slice(&chunk);
             }
-            if let Ok(value) = serde_json::from_slice(&body) {
-                if let Some(limits) = limits_from_metadata(&value, model.trim()) {
-                    result.context_window = result.context_window.or(limits.context_window);
-                    result.max_output_tokens =
-                        result.max_output_tokens.or(limits.max_output_tokens);
-                    if result.context_window.is_some() && result.max_output_tokens.is_some() {
-                        break;
+            if oversized {
+                continue;
+            }
+            if !model.is_empty() {
+                if let Ok(value) = serde_json::from_slice(&body) {
+                    if let Some(limits) = limits_from_metadata(&value, model) {
+                        result.context_window = result.context_window.or(limits.context_window);
+                        result.max_output_tokens =
+                            result.max_output_tokens.or(limits.max_output_tokens);
+                        if result.context_window.is_some() && result.max_output_tokens.is_some() {
+                            break;
+                        }
                     }
                 }
             }
         }
-        Some(result)
+        if saw_success {
+            return Ok(ModelProbe::Limits(result));
+        }
+        if let Some(error) = last_api_error {
+            return Err(error);
+        }
+        if let Some(status) = unsupported_status {
+            return Ok(ModelProbe::UnsupportedEndpoint(status));
+        }
+        if let Some(error) = last_transport_error {
+            return Err(error);
+        }
+        Ok(ModelProbe::Limits(result))
     }
 }
 

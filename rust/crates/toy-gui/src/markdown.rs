@@ -8,7 +8,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 
 use crate::theme::Tokens;
 
-const MAX_MARKDOWN_LEN: usize = 120_000;
+const MAX_MARKDOWN_LEN: usize = 360_000;
 const MAX_MARKDOWN_CACHE_ENTRIES: usize = 256;
 const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 1024;
 
@@ -36,17 +36,39 @@ enum HighlightToken {
 struct CachedMarkdown {
     text: String,
     blocks: Arc<[Block]>,
+    last_used: u64,
 }
 
 struct CachedHighlight {
     line: String,
     tokens: Arc<[(usize, usize, HighlightToken)]>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MarkdownCacheState {
+    tick: u64,
+    entries: HashMap<u64, CachedMarkdown>,
+}
+
+#[derive(Default)]
+struct HighlightCacheState {
+    tick: u64,
+    entries: HashMap<(HighlightLang, u64), CachedHighlight>,
+}
+
+struct StreamingMarkdownEntry {
+    key: u64,
+    text: String,
+    blocks: Arc<[Block]>,
 }
 
 thread_local! {
-    static MARKDOWN_CACHE: RefCell<HashMap<u64, CachedMarkdown>> = RefCell::new(HashMap::new());
-    static HIGHLIGHT_CACHE: RefCell<HashMap<(HighlightLang, u64), CachedHighlight>> =
-        RefCell::new(HashMap::new());
+    static MARKDOWN_CACHE: RefCell<MarkdownCacheState> = RefCell::new(MarkdownCacheState::default());
+    static STREAMING_MARKDOWN_CACHE: RefCell<Option<StreamingMarkdownEntry>> =
+        const { RefCell::new(None) };
+    static HIGHLIGHT_CACHE: RefCell<HighlightCacheState> =
+        RefCell::new(HighlightCacheState::default());
 }
 
 fn hash_str(text: &str) -> u64 {
@@ -55,32 +77,88 @@ fn hash_str(text: &str) -> u64 {
     hasher.finish()
 }
 
+fn evict_oldest_quarter<K: Eq + Hash + Clone, V>(
+    entries: &mut HashMap<K, V>,
+    max_entries: usize,
+    last_used: impl Fn(&V) -> u64,
+) {
+    if entries.len() < max_entries {
+        return;
+    }
+    let remove_count = (max_entries / 4).max(1);
+    let mut ages: Vec<(u64, K)> = entries
+        .iter()
+        .map(|(k, v)| (last_used(v), k.clone()))
+        .collect();
+    ages.sort_unstable_by_key(|(stamp, _)| *stamp);
+    for (_, key) in ages.into_iter().take(remove_count) {
+        entries.remove(&key);
+    }
+}
+
 fn parse_cached(text: &str) -> Arc<[Block]> {
     let key = hash_str(text);
     MARKDOWN_CACHE.with(|cache| {
-        if let Some(entry) = cache.borrow().get(&key) {
+        let mut cache = cache.borrow_mut();
+        cache.tick = cache.tick.wrapping_add(1);
+        let now = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key) {
             if entry.text == text {
+                entry.last_used = now;
                 return Arc::clone(&entry.blocks);
             }
         }
         let blocks: Arc<[Block]> = parse(text).into();
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(
+        evict_oldest_quarter(&mut cache.entries, MAX_MARKDOWN_CACHE_ENTRIES, |entry| {
+            entry.last_used
+        });
+        cache.entries.insert(
             key,
             CachedMarkdown {
                 text: text.to_owned(),
                 blocks: Arc::clone(&blocks),
+                last_used: now,
             },
         );
         blocks
     })
 }
 
+fn parse_streaming_cached(text: &str) -> Arc<[Block]> {
+    let key = hash_str(text);
+    STREAMING_MARKDOWN_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some(entry) = slot.as_ref() {
+            if entry.key == key && entry.text == text {
+                return Arc::clone(&entry.blocks);
+            }
+        }
+        let blocks: Arc<[Block]> = parse(text).into();
+        *slot = Some(StreamingMarkdownEntry {
+            key,
+            text: text.to_owned(),
+            blocks: Arc::clone(&blocks),
+        });
+        blocks
+    })
+}
+
 pub fn render(ui: &mut egui::Ui, text: &str, t: &Tokens) {
     render_with_trailing_space(ui, text, t, 3.0);
+}
+
+/// Render live streaming text using a dedicated 1-slot cache so rapidly growing
+/// prefixes do not pollute or flush the historical `MARKDOWN_CACHE`.
+pub fn render_streaming(ui: &mut egui::Ui, text: &str, t: &Tokens) {
+    if text.trim().is_empty() {
+        return;
+    }
+    if text.len() > MAX_MARKDOWN_LEN {
+        ui.add(egui::Label::new(egui::RichText::new(text).color(t.text)).wrap());
+        return;
+    }
+    let blocks = parse_streaming_cached(text);
+    render_blocks(ui, &blocks, t, 3.0);
 }
 
 /// `trailing_space` 为末尾留白；工具卡紧跟在正文后时可传 0 让两者贴在一起。
@@ -93,6 +171,10 @@ pub fn render_with_trailing_space(ui: &mut egui::Ui, text: &str, t: &Tokens, tra
         return;
     }
     let blocks = parse_cached(text);
+    render_blocks(ui, &blocks, t, trailing_space);
+}
+
+fn render_blocks(ui: &mut egui::Ui, blocks: &[Block], t: &Tokens, trailing_space: f32) {
     let render_id = ui.next_auto_id();
     ui.push_id(render_id, |ui| {
         let blocks_len = blocks.len();
@@ -154,8 +236,12 @@ fn highlight_tokens_cached(
     }
     let key = (lang, hash_str(code));
     HIGHLIGHT_CACHE.with(|cache| {
-        if let Some(entry) = cache.borrow().get(&key) {
+        let mut cache = cache.borrow_mut();
+        cache.tick = cache.tick.wrapping_add(1);
+        let now = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key) {
             if entry.line == code {
+                entry.last_used = now;
                 return Arc::clone(&entry.tokens);
             }
         }
@@ -177,15 +263,15 @@ fn highlight_tokens_cached(
                 (token.start(), token.end(), kind)
             })
             .collect();
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(
+        evict_oldest_quarter(&mut cache.entries, MAX_HIGHLIGHT_CACHE_ENTRIES, |entry| {
+            entry.last_used
+        });
+        cache.entries.insert(
             key,
             CachedHighlight {
                 line: code.to_owned(),
                 tokens: Arc::clone(&tokens),
+                last_used: now,
             },
         );
         tokens
@@ -245,6 +331,30 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, code: &str, t: &Tokens) {
 }
 
 pub(crate) fn code_panel(ui: &mut egui::Ui, lang: &str, preview: &str, full: &str, t: &Tokens) {
+    code_panel_inner(ui, lang, preview, full, t, false);
+}
+
+/// Virtualized code panel for large full-output viewer dialogs: uses `show_rows`
+/// so multi-thousand-line payloads only highlight and lay out visible lines.
+pub(crate) fn code_panel_virtualized(
+    ui: &mut egui::Ui,
+    lang: &str,
+    preview: &str,
+    full: &str,
+    t: &Tokens,
+) {
+    code_panel_inner(ui, lang, preview, full, t, true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn code_panel_inner(
+    ui: &mut egui::Ui,
+    lang: &str,
+    preview: &str,
+    full: &str,
+    t: &Tokens,
+    virtualized: bool,
+) {
     let id = ui.next_auto_id().with("syntax");
     let default = match lang {
         "bash" | "sh" | "shell" | "zsh" => "Bash",
@@ -312,25 +422,52 @@ pub(crate) fn code_panel(ui: &mut egui::Ui, lang: &str, preview: &str, full: &st
             let size = TextStyle::Monospace.resolve(ui.style()).size;
             let line_count = preview.bytes().filter(|&b| b == b'\n').count() + 1;
             let digits = (line_count.checked_ilog10().unwrap_or(0) as usize) + 1;
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (index, line) in preview.split('\n').enumerate() {
-                    ui.horizontal_top(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("{:>digits$}", index + 1))
-                                    .monospace()
-                                    .size(size)
-                                    .color(palette.text_dim),
-                            )
-                            .selectable(false),
-                        );
-                        let mut job = highlight_code(line, &mode, &palette, palette.text, size);
-                        job.wrap.max_width = ui.available_width().max(1.0);
-                        ui.add(egui::Label::new(job).wrap().selectable(true));
+            if virtualized {
+                let lines: Vec<&str> = preview.split('\n').collect();
+                let row_height = ui.text_style_height(&TextStyle::Monospace).max(size + 3.0);
+                egui::ScrollArea::both()
+                    .id_salt("full_output_rows")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, lines.len(), |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for index in row_range {
+                            let line = lines[index];
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{:>digits$}", index + 1))
+                                            .monospace()
+                                            .size(size)
+                                            .color(palette.text_dim),
+                                    )
+                                    .selectable(false),
+                                );
+                                let job = highlight_code(line, &mode, &palette, palette.text, size);
+                                ui.add(egui::Label::new(job).extend().selectable(true));
+                            });
+                        }
                     });
-                }
-            });
+            } else {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (index, line) in preview.split('\n').enumerate() {
+                        ui.horizontal_top(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("{:>digits$}", index + 1))
+                                        .monospace()
+                                        .size(size)
+                                        .color(palette.text_dim),
+                                )
+                                .selectable(false),
+                            );
+                            let mut job = highlight_code(line, &mode, &palette, palette.text, size);
+                            job.wrap.max_width = ui.available_width().max(1.0);
+                            ui.add(egui::Label::new(job).wrap().selectable(true));
+                        });
+                    }
+                });
+            }
         });
 }
 
@@ -417,20 +554,11 @@ fn render_table(ui: &mut egui::Ui, table: &Table, t: &Tokens) {
                         .with_row_color(move |row, _| (row % 2 == 0).then_some(stripe))
                         .spacing(egui::vec2(12.0, 8.0))
                         .show(ui, |ui| {
-                            for (row_index, row) in std::iter::once(&table.header)
-                                .chain(&table.rows)
-                                .enumerate()
-                            {
+                            for row in std::iter::once(&table.header).chain(&table.rows) {
                                 for (column, alignment) in table.alignments.iter().enumerate() {
                                     ui.vertical(|ui| {
                                         ui.set_width(column_width);
-                                        let mut spans =
-                                            row.get(column).cloned().unwrap_or_default();
-                                        if row_index == 0 {
-                                            for span in &mut spans {
-                                                span.strong = true;
-                                            }
-                                        }
+                                        let spans = row.get(column).map_or(&[][..], Vec::as_slice);
                                         let align = match alignment {
                                             Alignment::Center => egui::Align::Center,
                                             Alignment::Right => egui::Align::RIGHT,
@@ -439,7 +567,7 @@ fn render_table(ui: &mut egui::Ui, table: &Table, t: &Tokens) {
                                         egui::Frame::new()
                                             .inner_margin(egui::Margin::symmetric(6, 3))
                                             .show(ui, |ui| {
-                                                render_spans(ui, &spans, None, align, t);
+                                                render_spans(ui, spans, None, align, t);
                                             });
                                     });
                                 }
@@ -462,9 +590,17 @@ fn build_job(
         .iter()
         .any(|span| (heading_size.is_some() || span.strong) && !span.code);
     let bold_family = needs_bold_font.then(|| {
-        let bold = egui::FontFamily::Name("heading-bold".into());
-        ui.fonts(|fonts| fonts.families().contains(&bold))
-            .then_some(bold)
+        static HEADING_BOLD: std::sync::LazyLock<egui::FontFamily> =
+            std::sync::LazyLock::new(|| egui::FontFamily::Name("heading-bold".into()));
+        let id = egui::Id::new("markdown_has_heading_bold");
+        let has_bold = if let Some(cached) = ui.data(|data| data.get_temp::<bool>(id)) {
+            cached
+        } else {
+            let present = ui.fonts(|fonts| fonts.families().contains(&HEADING_BOLD));
+            ui.data_mut(|data| data.insert_temp(id, present));
+            present
+        };
+        has_bold.then(|| HEADING_BOLD.clone())
     });
     let bold_family = bold_family.flatten();
 
@@ -768,7 +904,13 @@ impl Builder {
             TagEnd::TableCell => self.table_row.push(std::mem::take(&mut self.spans)),
             TagEnd::TableHead => {
                 if let Some(table) = &mut self.table {
-                    table.header = std::mem::take(&mut self.table_row);
+                    let mut header = std::mem::take(&mut self.table_row);
+                    for cell in &mut header {
+                        for span in cell {
+                            span.strong = true;
+                        }
+                    }
+                    table.header = header;
                 }
             }
             TagEnd::TableRow => {

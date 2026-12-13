@@ -1,12 +1,12 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::{
     AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock, InputMessage,
     MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent,
-    SystemPrompt, SystemPromptBlock, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 use runtime::{
     ApiClient, ApiRequest, AssistantEvent, ContentBlock, ConversationMessage, MessageRole,
@@ -23,9 +23,24 @@ mod network_tests;
 #[path = "client_stream_tests.rs"]
 mod stream_tests;
 
+pub(crate) fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("toy-gui-io")
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 pub struct GuiApiClient {
     mcp: Option<tools::mcp_host::McpHostHandle>,
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
     client: AnthropicClient,
     model: String,
     max_tokens: u32,
@@ -33,6 +48,8 @@ pub struct GuiApiClient {
     thinking: std::cell::RefCell<String>,
     context_window: usize,
     allowed_tools: Option<Vec<String>>,
+    cached_tools: Vec<ToolDefinition>,
+    cached_tool_tokens: usize,
     /// 启用 Trae 反代时使用的稳定客户端标识；其它接口保持 `None`。
     session_user: Option<String>,
     /// Codex 网关是有状态的：调用方能通过重建远端线程从上下文耗尽中恢复。
@@ -47,12 +64,16 @@ impl GuiApiClient {
         tx: Sender<UiEvent>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+        let runtime = shared_tokio_runtime()?;
         let token = settings.token.trim().to_string();
         if token.is_empty() {
             return Err("请先在设置中填写 API Token".to_string());
         }
         let client = metadata_client(settings)?;
+        let allowed_tools = allowed_tool_names(settings);
+        let cached_tools = tool_definitions(allowed_tools.as_ref(), None);
+        let cached_tool_tokens = serde_json::to_string(&cached_tools)
+            .map_or(0, |value| runtime::estimate_text_tokens(&value));
         Ok(Self {
             mcp: None,
             runtime,
@@ -62,7 +83,9 @@ impl GuiApiClient {
             show_thinking: settings.show_thinking,
             thinking: std::cell::RefCell::default(),
             context_window: settings.context_window.max(1) as usize,
-            allowed_tools: allowed_tool_names(settings),
+            allowed_tools,
+            cached_tools,
+            cached_tool_tokens,
             session_user: settings
                 .endpoint_kind
                 .is_trae_proxy()
@@ -75,6 +98,9 @@ impl GuiApiClient {
 
     pub(crate) fn with_mcp(mut self, mcp: Option<tools::mcp_host::McpHostHandle>) -> Self {
         self.mcp = mcp;
+        self.cached_tools = tool_definitions(self.allowed_tools.as_ref(), self.mcp.as_ref());
+        self.cached_tool_tokens = serde_json::to_string(&self.cached_tools)
+            .map_or(0, |value| runtime::estimate_text_tokens(&value));
         self
     }
 
@@ -155,16 +181,19 @@ fn configure_transport(
     if ca.is_some() && settings.accept_invalid_certs {
         return Err("配置 CA 证书时必须关闭“跳过 TLS 证书校验”".into());
     }
-    let mut client = client
-        .with_no_proxy(settings.no_proxy)
-        .and_then(|client| client.with_accept_invalid_certs(settings.accept_invalid_certs))
-        .map_err(|error| error.to_string())?;
-    if let Some(path) = ca {
-        client = client
-            .with_ca_certificate_from_path(&path)
-            .map_err(|error| format!("CA 证书 {} 加载失败: {error}", path.display()))?;
-    }
-    Ok(client)
+    client
+        .with_transport(
+            settings.no_proxy,
+            settings.accept_invalid_certs,
+            ca.as_deref(),
+        )
+        .map_err(|error| {
+            if let Some(path) = &ca {
+                format!("CA 证书 {} 加载失败: {error}", path.display())
+            } else {
+                error.to_string()
+            }
+        })
 }
 
 #[cfg(test)]
@@ -377,7 +406,8 @@ pub(crate) fn is_remote_thread_lost_message(message: &str) -> bool {
         "thread has expired",
         "session has expired",
     ];
-    MARKERS.iter().any(|marker| message.contains(marker))
+    let lower = message.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 /// 网关等待 Codex 本轮完成超时：本轮可能仍在远端执行，必须换新线程重试。
@@ -392,10 +422,10 @@ fn has_payload(events: &[AssistantEvent]) -> bool {
     })
 }
 
-fn wait_before_retry(context: &RunContext, cancel: &AtomicBool, delay: Duration) -> bool {
+fn wait_before_retry(context: &RunContext, delay: Duration) -> bool {
     let deadline = Instant::now() + delay;
     while Instant::now() < deadline {
-        if context.is_cancelled() || cancel.load(Ordering::Acquire) {
+        if context.is_cancelled() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -498,7 +528,7 @@ impl ApiClient for GuiApiClient {
                 delay_secs: delay.as_secs(),
                 error: error.to_string(),
             });
-            if !wait_before_retry(context, self.cancel.as_ref(), delay) {
+            if !wait_before_retry(context, delay) {
                 return Err(RuntimeError::new("已停止生成"));
             }
         }
@@ -525,18 +555,17 @@ impl GuiApiClient {
         on_text: &mut dyn FnMut(&str),
         enable_tools: bool,
     ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        let definitions = if enable_tools {
-            tool_definitions(self.allowed_tools.as_ref(), self.mcp.as_ref())
+        let (definitions, tool_definition_tokens) = if enable_tools {
+            (self.cached_tools.clone(), self.cached_tool_tokens)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
-        let tool_definition_tokens = serde_json::to_string(&definitions)
-            .map_or(0, |value| runtime::estimate_text_tokens(&value));
+        let joined_system_prompt = request.system_prompt.join("\n\n");
         let mut conversation = Session::new();
         conversation.messages.clone_from(&request.messages);
         let mut budget = TokenBudget::from_parts(
             self.context_window,
-            &request.system_prompt.join("\n\n"),
+            &joined_system_prompt,
             &conversation,
             tool_definition_tokens,
             "",
@@ -558,16 +587,11 @@ impl GuiApiClient {
         if !self.stateful_gateway && budget.needs_compaction() {
             return Err(RuntimeError::new(format!("自动压缩后本次请求仍需约 {} tokens，窗口为 {}。请缩短本次输入、精简系统提示或减少启用的工具。", budget.required_tokens(), budget.context_window)));
         }
-        let message_request = MessageRequest {
+        let mut message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
             messages: convert_messages(&conversation.messages),
-            system: (!request.system_prompt.is_empty()).then(|| {
-                SystemPrompt::Blocks(vec![SystemPromptBlock::text(
-                    request.system_prompt.join("\n\n"),
-                )
-                .with_cache_control(CacheControl::ephemeral())])
-            }),
+            system: SystemPrompt::from_sections(&request.system_prompt),
             tool_choice: (!definitions.is_empty()).then_some(ToolChoice::Auto),
             tools: (!definitions.is_empty()).then_some(definitions),
             stream: true,
@@ -677,15 +701,10 @@ impl GuiApiClient {
                 return Ok(events);
             }
 
+            message_request.stream = false;
             let response = self
                 .client
-                .send_message_with_context(
-                    &MessageRequest {
-                        stream: false,
-                        ..message_request.clone()
-                    },
-                    context,
-                )
+                .send_message_with_context(&message_request, context)
                 .await
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
             let events = self.response_to_events(response);

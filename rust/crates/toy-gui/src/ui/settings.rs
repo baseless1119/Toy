@@ -3,12 +3,12 @@ use eframe::egui::{
     Stroke, StrokeKind, TextEdit, Vec2,
 };
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::app::ToyApp;
 use crate::settings::{ApiProtocol, EndpointKind, ThemeMode, TokenKind, ToolTier, PRESETS};
@@ -609,19 +609,32 @@ fn connection_test_bar(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
 
 fn run_connection_test(settings: &crate::settings::Settings) -> Result<String, String> {
     let client = crate::client::metadata_client(settings).map_err(|e| format!("配置无效：{e}"))?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("无法创建运行时：{e}"))?;
+    let runtime =
+        crate::client::shared_tokio_runtime().map_err(|e| format!("无法创建运行时：{e}"))?;
     let model = settings.model.trim();
-    let limits = runtime.block_on(client.model_limits(model));
-    match (limits.context_window, limits.max_output_tokens) {
-        (Some(ctx), Some(out)) => Ok(format!("连接成功 · 窗口 {ctx} / 回复上限 {out} tokens")),
-        (Some(ctx), None) => Ok(format!("连接成功 · 已识别上下文窗口 {ctx} tokens")),
-        (None, Some(out)) => Ok(format!("连接成功 · 已识别回复上限 {out} tokens")),
-        (None, None) => {
-            Ok("接口可达（该服务未在 /models 返回容量字段，将使用内置规格或保守预算）".into())
+    match runtime.block_on(client.probe_model_limits(model)) {
+        Ok(api::ModelProbe::Limits(limits)) => {
+            match (limits.context_window, limits.max_output_tokens) {
+                (Some(ctx), Some(out)) => {
+                    Ok(format!("连接成功 · 窗口 {ctx} / 回复上限 {out} tokens"))
+                }
+                (Some(ctx), None) => Ok(format!("连接成功 · 已识别上下文窗口 {ctx} tokens")),
+                (None, Some(out)) => Ok(format!("连接成功 · 已识别回复上限 {out} tokens")),
+                (None, None) => Ok(
+                    "接口可达（该服务未在 /models 返回容量字段，将使用内置规格或保守预算）".into(),
+                ),
+            }
         }
+        Ok(api::ModelProbe::UnsupportedEndpoint(status)) => Ok(format!(
+            "网络与证书正常，但服务端未开放 /models 查询（HTTP {status}），暂无法验证模型与 Token"
+        )),
+        Err(api::ApiError::Api { status, .. }) if matches!(status.as_u16(), 401 | 403) => {
+            Err(format!(
+                "鉴权失败（HTTP {}），请检查 API Token 或认证方式",
+                status.as_u16()
+            ))
+        }
+        Err(error) => Err(format!("连接失败：{error}")),
     }
 }
 
@@ -1085,8 +1098,56 @@ fn files_section(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
+const FILE_STATUS_CACHE_TTL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+enum StatusTone {
+    Success,
+    Warning,
+    Danger,
+    Faint,
+}
+
+impl StatusTone {
+    fn color(self, t: &Tokens) -> Color32 {
+        match self {
+            Self::Success => t.success,
+            Self::Warning => t.warning,
+            Self::Danger => t.danger,
+            Self::Faint => t.text_faint,
+        }
+    }
+}
+
+struct CachedFileStatus {
+    checked_at: Instant,
+    exists: bool,
+    text: String,
+    tone: StatusTone,
+}
+
+fn file_status_cache() -> &'static Mutex<HashMap<(bool, PathBuf), CachedFileStatus>> {
+    static CACHE: OnceLock<Mutex<HashMap<(bool, PathBuf), CachedFileStatus>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_file_status_cache(path: &Path) {
+    if let Ok(mut cache) = file_status_cache().lock() {
+        cache.remove(&(true, path.to_path_buf()));
+        cache.remove(&(false, path.to_path_buf()));
+    }
+}
+
 fn injection_file_status(path: &Path, t: &Tokens) -> (String, Color32) {
-    match std::fs::read_to_string(path) {
+    let key = (true, path.to_path_buf());
+    if let Ok(cache) = file_status_cache().lock() {
+        if let Some(entry) = cache.get(&key) {
+            if entry.checked_at.elapsed() < FILE_STATUS_CACHE_TTL {
+                return (entry.text.clone(), entry.tone.color(t));
+            }
+        }
+    }
+    let (exists, text, tone) = match std::fs::read_to_string(path) {
         Ok(content) => {
             let sections = runtime::parse_injection(&content);
             let head_len = sections
@@ -1109,7 +1170,11 @@ fn injection_file_status(path: &Path, t: &Tokens) -> (String, Color32) {
                 && redteam_len == 0
                 && detail_len.is_none()
             {
-                ("该文件为空，不会注入".to_string(), t.warning)
+                (
+                    true,
+                    "该文件为空，不会注入".to_string(),
+                    StatusTone::Warning,
+                )
             } else {
                 let mut parts = Vec::new();
                 if head_len > 0 {
@@ -1129,11 +1194,71 @@ fn injection_file_status(path: &Path, t: &Tokens) -> (String, Color32) {
                 if let Some(detail_len) = detail_len {
                     parts.push(format!("详细 {detail_len} 字（按需读取）"));
                 }
-                (format!("已就绪：{}", parts.join(" · ")), t.success)
+                (
+                    true,
+                    format!("已就绪：{}", parts.join(" · ")),
+                    StatusTone::Success,
+                )
             }
         }
-        Err(_) => (format!("未找到：{}", path.display()), t.danger),
+        Err(_) => (
+            false,
+            format!("未找到：{}", path.display()),
+            StatusTone::Danger,
+        ),
+    };
+    if let Ok(mut cache) = file_status_cache().lock() {
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedFileStatus {
+                checked_at: Instant::now(),
+                exists,
+                text: text.clone(),
+                tone,
+            },
+        );
     }
+    (text, tone.color(t))
+}
+
+fn instruction_file_status(path: &Path, t: &Tokens) -> (bool, String, Color32) {
+    let key = (false, path.to_path_buf());
+    if let Ok(cache) = file_status_cache().lock() {
+        if let Some(entry) = cache.get(&key) {
+            if entry.checked_at.elapsed() < FILE_STATUS_CACHE_TTL {
+                return (entry.exists, entry.text.clone(), entry.tone.color(t));
+            }
+        }
+    }
+    let (exists, text, tone) = match std::fs::read_to_string(path) {
+        Ok(content) => (
+            true,
+            format!("已存在 · {} 字", content.chars().count()),
+            StatusTone::Success,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (false, "未创建".to_string(), StatusTone::Faint)
+        }
+        Err(_) => (path.exists(), "无法读取".to_string(), StatusTone::Danger),
+    };
+    if let Ok(mut cache) = file_status_cache().lock() {
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedFileStatus {
+                checked_at: Instant::now(),
+                exists,
+                text: text.clone(),
+                tone,
+            },
+        );
+    }
+    (exists, text, tone.color(t))
 }
 
 fn instruction_row(
@@ -1145,6 +1270,7 @@ fn instruction_row(
     t: &Tokens,
 ) {
     let path = root.join(relative);
+    let (exists, status, color) = instruction_file_status(&path, t);
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -1155,21 +1281,11 @@ fn instruction_row(
         )
         .on_hover_text(path.display().to_string());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let exists = path.exists();
             let action = if exists { "编辑" } else { "新建" };
             if crate::ui::filled_button(ui, action, Vec2::new(0.0, 30.0), t).clicked() {
+                invalidate_file_status_cache(&path);
                 app.open_instruction_file(&path);
             }
-            let (status, color) = match std::fs::read_to_string(&path) {
-                Ok(content) => (
-                    format!("已存在 · {} 字", content.chars().count()),
-                    t.success,
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    ("未创建".to_string(), t.text_faint)
-                }
-                Err(_) => ("无法读取".to_string(), t.danger),
-            };
             ui.label(RichText::new(status).size(theme::TEXT_SMALL).color(color));
         });
     });
@@ -1430,37 +1546,73 @@ fn mcp_section(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
         return;
     };
 
-    let entries = scan_mcp_servers(&root);
-    let snapshot = tools::mcp_host::snapshot(&root);
-    let mut needs_start = false;
-    let (busy, prerelease) = {
+    let (entries, snapshot, busy, prerelease, needs_start, top_output) = {
         let Ok(mut state) = mcp_ui().lock() else {
             return;
         };
-        if state.last_root.as_ref() != Some(&root) {
+        let mut needs_start = false;
+        let root_changed = state.last_root.as_ref() != Some(&root);
+        if root_changed {
             state.editor = None;
             state.last_root = Some(root.clone());
             state.output.clear();
             state.output_for = None;
-            if snapshot.is_none() {
-                needs_start = true;
-            }
+            state.cached_entries = None;
+            state.cached_snapshot = None;
         }
-        (state.busy, state.prerelease)
+        let entries_fresh = state
+            .cached_entries
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(1500));
+        if !entries_fresh {
+            state.cached_entries = Some((Instant::now(), scan_mcp_servers(&root)));
+        }
+        let snapshot_fresh = state
+            .cached_snapshot
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(500));
+        if !snapshot_fresh {
+            state.cached_snapshot = Some((Instant::now(), tools::mcp_host::snapshot(&root)));
+        }
+        let entries = state
+            .cached_entries
+            .as_ref()
+            .map_or_else(Vec::new, |(_, list)| list.clone());
+        let snapshot = state
+            .cached_snapshot
+            .as_ref()
+            .and_then(|(_, snap)| snap.clone());
+        if root_changed && snapshot.is_none() {
+            needs_start = true;
+        }
+        let top_output = if state.output_for.is_none() && !state.output.is_empty() {
+            Some(state.output.clone())
+        } else {
+            None
+        };
+        (
+            entries,
+            snapshot,
+            state.busy,
+            state.prerelease,
+            needs_start,
+            top_output,
+        )
     };
     if needs_start && !busy {
-        start_mcp_task(root.clone(), prerelease, McpAction::Reload, None);
+        start_mcp_task(
+            root.clone(),
+            prerelease,
+            McpAction::Reload,
+            None,
+            ui.ctx().clone(),
+        );
     }
 
     card(ui, t, |ui| {
         mcp_config_editor(ui, &root, busy, t);
-        if busy {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
-        }
-        if let Ok(state) = mcp_ui().lock() {
-            if state.output_for.is_none() && !state.output.is_empty() {
-                ui.label(&state.output);
-            }
+        if let Some(output) = top_output {
+            ui.label(output);
         }
         if entries.is_empty() {
             card(ui, t, |ui| {
@@ -1497,14 +1649,12 @@ fn mcp_server_card(
             .map(|name| name[prefix.len()..].to_string())
             .collect::<Vec<_>>()
     });
-    let mut expanded = mcp_ui()
-        .lock()
-        .is_ok_and(|state| state.expanded.contains(&entry.name));
-    let (busy, prerelease, output) = {
+    let (initial_expanded, busy, prerelease, output) = {
         let Ok(state) = mcp_ui().lock() else {
             return;
         };
         (
+            state.expanded.contains(&entry.name),
             state.busy,
             state.prerelease,
             if state.output_for.as_deref() == Some(entry.name.as_str()) {
@@ -1514,6 +1664,7 @@ fn mcp_server_card(
             },
         )
     };
+    let mut expanded = initial_expanded;
     let mut enabled = !entry.disabled;
     let mut toggle = None;
     let mut use_prerelease = prerelease;
@@ -1571,11 +1722,11 @@ fn mcp_server_card(
                         }
                         ui.close();
                     }
-                    if ui.add_enabled(!busy,egui::Button::new("重新加载工具")).clicked(){start_mcp_task(root.to_owned(),prerelease,McpAction::Reload,Some(entry.name.clone()));ui.close();}
+                    if ui.add_enabled(!busy,egui::Button::new("重新加载工具")).clicked(){start_mcp_task(root.to_owned(),prerelease,McpAction::Reload,Some(entry.name.clone()),ui.ctx().clone());ui.close();}
                     ui.menu_button(RichText::new("删除").color(t.danger),|ui|{
                         if ui.button("确认移除此配置").clicked(){
                             let result=runtime::ConfigLoader::default_for(root).discover().into_iter().find(|s|s.path==entry.file).ok_or_else(||"找不到配置文件".to_string()).and_then(McpEditor::open).and_then(|mut e|{e.target=Some(entry.name.clone());e.draft="{}".into();e.save()});
-                            match result {Ok(())=>start_mcp_task(root.to_owned(),prerelease,McpAction::Reload,None),Err(e)=>if let Ok(mut state)=mcp_ui().lock(){state.output_for=None;state.output=e;}}
+                            match result {Ok(())=>{invalidate_mcp_cache();start_mcp_task(root.to_owned(),prerelease,McpAction::Reload,None,ui.ctx().clone());},Err(e)=>if let Ok(mut state)=mcp_ui().lock(){state.output_for=None;state.output=e;}}
                             ui.close();
                         }
                     });
@@ -1617,6 +1768,7 @@ fn mcp_server_card(
                         prerelease,
                         McpAction::Reload,
                         Some(entry.name.clone()),
+                        ui.ctx().clone(),
                     );
                 }
                 if entry.name == "aoci" {
@@ -1626,6 +1778,7 @@ fn mcp_server_card(
                             prerelease,
                             McpAction::Status,
                             Some(entry.name.clone()),
+                            ui.ctx().clone(),
                         );
                     }
                     if crate::ui::filled_button(ui, "更新 AOCI", Vec2::new(96.0, 28.0), t).clicked()
@@ -1636,6 +1789,7 @@ fn mcp_server_card(
                             prerelease,
                             McpAction::Update,
                             Some(entry.name.clone()),
+                            ui.ctx().clone(),
                         );
                     }
                 }
@@ -1655,7 +1809,7 @@ fn mcp_server_card(
             if busy {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    crate::ui::activity_indicator(ui, 13.0, t.accent);
                     ui.label(
                         RichText::new("正在处理…")
                             .size(theme::TEXT_SMALL)
@@ -1681,21 +1835,25 @@ fn mcp_server_card(
         }
     });
 
-    if let Ok(mut state) = mcp_ui().lock() {
-        if expanded {
-            state.expanded.insert(entry.name.clone());
-        } else {
-            state.expanded.remove(&entry.name);
+    if expanded != initial_expanded {
+        if let Ok(mut state) = mcp_ui().lock() {
+            if expanded {
+                state.expanded.insert(entry.name.clone());
+            } else {
+                state.expanded.remove(&entry.name);
+            }
         }
     }
     if let Some(enabled) = toggle {
         match set_server_disabled(&entry.file, &entry.name, !enabled) {
             Ok(()) => {
+                invalidate_mcp_cache();
                 start_mcp_task(
                     root.to_path_buf(),
                     prerelease,
                     McpAction::Reload,
                     Some(entry.name.clone()),
+                    ui.ctx().clone(),
                 );
             }
             Err(error) => {
@@ -1740,6 +1898,15 @@ struct McpUiState {
     expanded: BTreeSet<String>,
     last_root: Option<PathBuf>,
     editor: Option<McpEditor>,
+    cached_entries: Option<(Instant, Vec<McpEntry>)>,
+    cached_snapshot: Option<(Instant, Option<tools::mcp_host::McpSnapshot>)>,
+}
+
+fn invalidate_mcp_cache() {
+    if let Ok(mut state) = mcp_ui().lock() {
+        state.cached_entries = None;
+        state.cached_snapshot = None;
+    }
 }
 
 fn mcp_ui() -> &'static Mutex<McpUiState> {
@@ -1837,11 +2004,11 @@ impl McpEditor {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn mcp_config_editor(ui: &mut egui::Ui, root: &Path, busy: bool, t: &Tokens) {
-    let Ok(mut state) = mcp_ui().lock() else {
-        return;
-    };
     let mut reload = false;
+    let mut opened_editor: Option<McpEditor> = None;
+    let mut open_error: Option<String> = None;
     ui.horizontal(|ui| {
         ui.strong("MCP Servers 管理");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1854,11 +2021,10 @@ fn mcp_config_editor(ui: &mut egui::Ui, root: &Path, busy: bool, t: &Tokens) {
                         match McpEditor::open(source) {
                             Ok(mut e) => {
                                 e.draft = "{}".into();
-                                state.editor = Some(e);
+                                opened_editor = Some(e);
                             }
                             Err(e) => {
-                                state.output_for = None;
-                                state.output = e;
+                                open_error = Some(e);
                             }
                         }
                         ui.close();
@@ -1871,7 +2037,23 @@ fn mcp_config_editor(ui: &mut egui::Ui, root: &Path, busy: bool, t: &Tokens) {
                 && !busy;
         });
     });
-    if let Some(editor) = &mut state.editor {
+
+    let (mut editor, prerelease) = {
+        let Ok(mut state) = mcp_ui().lock() else {
+            return;
+        };
+        if let Some(e) = opened_editor {
+            state.editor = Some(e);
+        }
+        if let Some(err) = open_error {
+            state.output_for = None;
+            state.output = err;
+        }
+        (state.editor.take(), state.prerelease)
+    };
+
+    let mut save_error: Option<String> = None;
+    if let Some(mut active_editor) = editor.take() {
         let mut save = false;
         let mut close = false;
         egui::Modal::new(egui::Id::new("manual_mcp_config")).show(ui.ctx(), |ui| {
@@ -1881,10 +2063,10 @@ fn mcp_config_editor(ui: &mut egui::Ui, root: &Path, busy: bool, t: &Tokens) {
                     .max(160.0),
             );
             ui.heading("手动配置");
-            ui.label(editor.source.path.display().to_string());
+            ui.label(active_editor.source.path.display().to_string());
             ui.label("粘贴服务配置 JSON，可包含 mcpServers 外层字段。");
             ui.add(
-                TextEdit::multiline(&mut editor.draft)
+                TextEdit::multiline(&mut active_editor.draft)
                     .code_editor()
                     .desired_rows(7)
                     .desired_width(f32::INFINITY),
@@ -1893,14 +2075,15 @@ fn mcp_config_editor(ui: &mut egui::Ui, root: &Path, busy: bool, t: &Tokens) {
                 if ui.button("插入 stdio 示例").clicked() {
                     if let Ok(mut value) = serde_json::from_str::<
                         serde_json::Map<String, serde_json::Value>,
-                    >(&editor.draft)
+                    >(&active_editor.draft)
                     {
                         let mut name = "my-server".to_owned();
                         while value.contains_key(&name) {
                             name.push('_');
                         }
                         value.insert(name, serde_json::json!({"command":"mcp-server","args":[]}));
-                        editor.draft = serde_json::to_string_pretty(&value).unwrap_or_default();
+                        active_editor.draft =
+                            serde_json::to_string_pretty(&value).unwrap_or_default();
                     }
                 }
                 save = ui
@@ -1910,25 +2093,41 @@ fn mcp_config_editor(ui: &mut egui::Ui, root: &Path, busy: bool, t: &Tokens) {
             });
         });
         if save {
-            match editor.save() {
+            match active_editor.save() {
                 Ok(()) => {
+                    invalidate_mcp_cache();
                     close = true;
                     reload = true;
                 }
                 Err(e) => {
-                    state.output_for = None;
-                    state.output = format!("保存失败：{e}");
+                    save_error = Some(format!("保存失败：{e}"));
                 }
             }
         }
-        if close {
-            state.editor = None;
+        if !close {
+            editor = Some(active_editor);
         }
     }
-    let prerelease = state.prerelease;
-    drop(state);
+
+    if editor.is_some() || save_error.is_some() {
+        if let Ok(mut state) = mcp_ui().lock() {
+            if let Some(active_editor) = editor {
+                state.editor = Some(active_editor);
+            }
+            if let Some(err) = save_error {
+                state.output_for = None;
+                state.output = err;
+            }
+        }
+    }
     if reload {
-        start_mcp_task(root.to_owned(), prerelease, McpAction::Reload, None);
+        start_mcp_task(
+            root.to_owned(),
+            prerelease,
+            McpAction::Reload,
+            None,
+            ui.ctx().clone(),
+        );
     }
 }
 
@@ -1956,6 +2155,7 @@ fn project_mcp_editor_round_trip() {
     assert_eq!(read_settings(&entry.path).unwrap(), saved);
 }
 
+#[derive(Clone)]
 struct McpEntry {
     name: String,
     detail: String,
@@ -2042,8 +2242,19 @@ fn set_server_disabled(file: &Path, name: &str, disabled: bool) -> Result<(), St
         object.remove("disabled");
     }
     let pretty = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-    std::fs::write(file, format!("{pretty}\n"))
-        .map_err(|error| format!("写入 {} 失败: {error}", file.display()))
+    let parent = file
+        .parent()
+        .ok_or_else(|| format!("无法定位 {} 的目录", file.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("写入 {} 失败: {error}", file.display()))?;
+    std::io::Write::write_all(&mut temp, format!("{pretty}\n").as_bytes())
+        .map_err(|error| format!("写入 {} 失败: {error}", file.display()))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| format!("落盘 {} 失败: {error}", file.display()))?;
+    temp.persist(file)
+        .map_err(|error| format!("写入 {} 失败: {error}", file.display()))?;
+    Ok(())
 }
 
 fn toy_cli() -> PathBuf {
@@ -2062,7 +2273,13 @@ enum McpAction {
     Update,
 }
 
-fn start_mcp_task(root: PathBuf, prerelease: bool, action: McpAction, output_for: Option<String>) {
+fn start_mcp_task(
+    root: PathBuf,
+    prerelease: bool,
+    action: McpAction,
+    output_for: Option<String>,
+    repaint: egui::Context,
+) {
     {
         let Ok(mut state) = mcp_ui().lock() else {
             return;
@@ -2125,7 +2342,10 @@ fn start_mcp_task(root: PathBuf, prerelease: bool, action: McpAction, output_for
         if let Ok(mut state) = mcp_ui().lock() {
             state.busy = false;
             state.output = text;
+            state.cached_entries = None;
+            state.cached_snapshot = None;
         }
+        repaint.request_repaint();
     });
 }
 

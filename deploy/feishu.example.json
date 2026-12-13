@@ -1,6 +1,7 @@
 {
   "app_id": "cli_xxxxxxxxxxxxxxxx",
   "app_secret": "your-app-secret",
-  "allow_open_ids": [],
+  "allow_open_ids": ["ou_xxxxxxxxxxxxxxxx"],
+  "allow_danger_full_access": false,
   "project_root": "/home/ubuntu/toy-work"
 }

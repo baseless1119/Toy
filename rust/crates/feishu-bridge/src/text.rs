@@ -31,14 +31,24 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    if limit == 0 {
+    if limit == 0 || text.len() <= limit {
         return vec![text.to_string()];
     }
-    let chars = text.chars().collect::<Vec<_>>();
-    chars
-        .chunks(limit)
-        .map(|chunk| chunk.iter().collect::<String>())
-        .collect()
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (byte_index, _) in text.char_indices() {
+        if count == limit {
+            chunks.push(text[start..byte_index].to_string());
+            start = byte_index;
+            count = 0;
+        }
+        count += 1;
+    }
+    if start < text.len() {
+        chunks.push(text[start..].to_string());
+    }
+    chunks
 }
 
 #[cfg(test)]

@@ -89,6 +89,8 @@ pub struct ToyApp {
     pub(crate) file_index: usize,
     pub(crate) file_focus: bool,
     pub(crate) project_files: Vec<String>,
+    project_files_scanned: bool,
+    file_match_cache: std::cell::RefCell<FileSearchCache>,
     file_scan_rx: Option<(PathBuf, Receiver<Vec<String>>)>,
     /// 当前会话磁盘上可撤销的文件改动检查点数量（随会话切换/回合结束刷新，不逐帧读盘）。
     pub(crate) checkpoint_count: usize,
@@ -222,18 +224,23 @@ fn load_plan(root: &std::path::Path, id: &str) -> Option<SessionPlan> {
 }
 
 fn save_plan(root: &std::path::Path, id: &str, plan: &SessionPlan) -> Result<(), String> {
+    use std::io::Write;
     let path = plan_path(root, id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "无法定位计划文件目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let mut lock = plan_lock(&path).ok_or_else(|| "无法创建计划锁文件".to_string())?;
     let _guard = lock.write().map_err(|error| error.to_string())?;
     let contents = serde_json::to_string_pretty(plan).map_err(|error| error.to_string())?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, contents).map_err(|error| error.to_string())?;
-    // Windows 不允许 rename 覆盖已有文件，先移除旧计划再替换。
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&temp, &path).map_err(|error| error.to_string())
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    temp.write_all(contents.as_bytes())
+        .map_err(|error| error.to_string())?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temp.persist(&path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn remove_plan(root: &std::path::Path, id: &str) {
@@ -254,13 +261,32 @@ fn plan_continuation_prompt(plan: &SessionPlan) -> String {
 
 pub(crate) fn append_bounded(target: &mut String, text: &str, limit: usize) {
     target.push_str(text);
+    // Every UTF-8 char is at least 1 byte, so when byte length <= limit we
+    // never need to scan the whole buffer.
+    if target.len() <= limit {
+        return;
+    }
     if target.chars().count() > limit {
-        let keep_from = target
-            .char_indices()
-            .nth(target.chars().count().saturating_sub(limit))
-            .map_or(0, |(index, _)| index);
+        let keep_from = if limit == 0 {
+            target.len()
+        } else {
+            target
+                .char_indices()
+                .rev()
+                .nth(limit - 1)
+                .map_or(0, |(index, _)| index)
+        };
         target.drain(..keep_from);
     }
+}
+
+#[derive(Default)]
+struct FileSearchCache {
+    files_len: usize,
+    first_file: String,
+    last_file: String,
+    lower_paths: Vec<String>,
+    last_query: Option<(String, usize, Vec<usize>)>,
 }
 
 pub(crate) type SessionKey = (PathBuf, String);
@@ -360,6 +386,8 @@ impl ToyApp {
             file_index: 0,
             file_focus: false,
             project_files: Vec::new(),
+            project_files_scanned: false,
+            file_match_cache: std::cell::RefCell::default(),
             file_scan_rx: None,
             checkpoint_count: 0,
             pending_rename_session: None,
@@ -387,7 +415,11 @@ impl ToyApp {
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut app = Self::empty(Settings::load());
+        let (loaded_settings, load_warning) = Settings::load_with_report();
+        let mut app = Self::empty(loaded_settings);
+        if let Some(warning) = load_warning {
+            app.error = Some(warning);
+        }
         app.context_discovery.start();
         app.load_project_list();
         theme::apply(&cc.egui_ctx, app.settings.theme);
@@ -717,6 +749,9 @@ impl ToyApp {
     fn settings_for(&self, key: Option<&SessionKey>) -> Settings {
         let mut settings = self.settings.clone();
         settings.redteam_enabled = false;
+        if self.settings.session_selections.is_empty() {
+            return settings;
+        }
         if let Some(selection) = key
             .and_then(|k| serde_json::to_string(k).ok())
             .and_then(|k| self.settings.session_selections.get(&k))
@@ -760,12 +795,12 @@ impl ToyApp {
         const RESERVED_TOOL_DEFINITION_TOKENS: usize = 4_000;
         const SAFETY_MARGIN_TOKENS: usize = 1_000;
 
+        let settings = self.turn_settings();
         // Stateful Codex owns its context and compression. A local fallback
         // capacity must never discard history or rewrite its transcript.
-        if self.settings.protocol == crate::settings::ApiProtocol::CodexAppServer {
+        if settings.protocol == crate::settings::ApiProtocol::CodexAppServer {
             return false;
         }
-        let settings = self.turn_settings();
         let threshold = settings.auto_compact_tokens as usize;
         let Some(session) = self.session.as_ref() else {
             return false;
@@ -855,7 +890,7 @@ impl ToyApp {
             self.set_error("请先打开项目");
             return;
         }
-        if self.settings.token.trim().is_empty() {
+        if self.selected_settings().token.trim().is_empty() {
             self.set_error("请先在设置中填写 API Token");
             self.open_settings(0);
             return;
@@ -1244,7 +1279,44 @@ impl ToyApp {
                     }
                     events
                 });
+            let mut pending_text_delta = String::new();
+            let mut pending_thinking_delta = String::new();
+            let flush_deltas = |turns: &mut HashMap<SessionKey, RunningTurn>,
+                                id: &SessionKey,
+                                text_buf: &mut String,
+                                thinking_buf: &mut String| {
+                if !text_buf.is_empty() {
+                    if let Some(turn) = turns.get_mut(id) {
+                        append_bounded(&mut turn.stream_text, text_buf, MAX_LIVE_TEXT_CHARS);
+                    }
+                    text_buf.clear();
+                }
+                if !thinking_buf.is_empty() {
+                    if let Some(turn) = turns.get_mut(id) {
+                        append_bounded(
+                            &mut turn.stream_thinking,
+                            thinking_buf,
+                            MAX_LIVE_THINKING_CHARS,
+                        );
+                    }
+                    thinking_buf.clear();
+                }
+            };
             for event in events {
+                if let UiEvent::Agent(runtime::AgentEvent::TextDelta(text)) = event {
+                    pending_text_delta.push_str(&text);
+                    continue;
+                }
+                if let UiEvent::ThinkingDelta(text) = event {
+                    pending_thinking_delta.push_str(&text);
+                    continue;
+                }
+                flush_deltas(
+                    &mut self.turns,
+                    &id,
+                    &mut pending_text_delta,
+                    &mut pending_thinking_delta,
+                );
                 match event {
                     UiEvent::SkillDiagnostics(diagnostics) => {
                         self.skill_diagnostics =
@@ -1255,11 +1327,6 @@ impl ToyApp {
                     | UiEvent::InputsDiscarded { .. }
                     | UiEvent::OwnerFinished { .. }) => self.handle_batch_event(&id, event),
                     UiEvent::Agent(agent_event) => match agent_event {
-                        runtime::AgentEvent::TextDelta(text) => {
-                            if let Some(turn) = self.turns.get_mut(&id) {
-                                append_bounded(&mut turn.stream_text, &text, MAX_LIVE_TEXT_CHARS);
-                            }
-                        }
                         runtime::AgentEvent::ContextBudget {
                             used_tokens,
                             context_window,
@@ -1386,15 +1453,7 @@ impl ToyApp {
                             );
                         }
                     }
-                    UiEvent::ThinkingDelta(text) => {
-                        if let Some(turn) = self.turns.get_mut(&id) {
-                            append_bounded(
-                                &mut turn.stream_thinking,
-                                &text,
-                                MAX_LIVE_THINKING_CHARS,
-                            );
-                        }
-                    }
+                    UiEvent::ThinkingDelta(_) => {}
                     UiEvent::SessionFinished {
                         tree,
                         error,
@@ -1404,6 +1463,12 @@ impl ToyApp {
                     }
                 }
             }
+            flush_deltas(
+                &mut self.turns,
+                &id,
+                &mut pending_text_delta,
+                &mut pending_thinking_delta,
+            );
         }
         for (id, tree, error, save_error) in finished {
             self.learn_context_limit(&id, error.as_deref());
@@ -1484,7 +1549,9 @@ impl ToyApp {
             }
         }
         self.reload_sessions();
-        self.refresh_workspace(&key.0);
+        if self.project_root.as_ref() != Some(&key.0) {
+            self.refresh_workspace(&key.0);
+        }
         self.sync_running();
         if viewing {
             if let Some(error) = save_error {
@@ -1931,12 +1998,19 @@ impl ToyApp {
         settings
     }
 
+    pub(crate) fn context_usage_summary(&self) -> (crate::context_capacity::Capacity, Option<f32>) {
+        let capacity = self.context_capacity();
+        #[allow(clippy::cast_precision_loss)]
+        let percent = capacity.tokens.map(|window| {
+            let used = self.context_tokens() as f32;
+            (used / window as f32 * 100.0).clamp(0.0, 100.0)
+        });
+        (capacity, percent)
+    }
+
+    #[cfg(test)]
     pub(crate) fn context_percent(&self) -> Option<f32> {
-        #[allow(clippy::cast_precision_loss)]
-        let window = self.context_capacity().tokens? as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let used = self.context_tokens() as f32;
-        Some((used / window * 100.0).clamp(0.0, 100.0))
+        self.context_usage_summary().1
     }
 
     pub(crate) fn begin_rename_session(&mut self, id: &str) {
@@ -1970,7 +2044,6 @@ impl ToyApp {
         if let Some(turn) = self.turns.get_mut(&(root.clone(), id.clone())) {
             turn.session_title = title;
             self.reload_sessions();
-            self.refresh_workspace(&root);
             self.cancel_rename_session();
             return;
         }
@@ -2016,6 +2089,7 @@ impl ToyApp {
 
     fn start_file_scan(&mut self, root: PathBuf) {
         self.project_files.clear();
+        self.project_files_scanned = false;
         let (tx, rx) = std::sync::mpsc::channel();
         let scan_root = root.clone();
         std::thread::spawn(move || {
@@ -2033,6 +2107,7 @@ impl ToyApp {
             Ok(files) => {
                 if self.project_root.as_ref() == Some(root) {
                     self.project_files = files;
+                    self.project_files_scanned = true;
                 }
                 self.file_scan_rx = None;
             }
@@ -2049,9 +2124,10 @@ impl ToyApp {
             self.set_error("请先打开项目");
             return;
         };
-        if self.project_files.is_empty() {
+        if self.project_files.is_empty() && !self.project_files_scanned {
             // 若后台扫描尚未完成，则立即就地扫描保证 Ctrl+P 可用。
             self.project_files = collect_project_files(&root);
+            self.project_files_scanned = true;
             self.file_scan_rx = None;
         }
         if self.project_files.is_empty() {
@@ -2104,31 +2180,57 @@ impl ToyApp {
     /// 按文件名优先、路径其次的规则过滤项目文件，供 Ctrl+P 与输入框 `@` 补全共用。
     pub(crate) fn match_files_for_query(&self, raw_query: &str, limit: usize) -> Vec<usize> {
         let query = raw_query.trim().to_lowercase();
-        let mut ranked = self
-            .project_files
-            .iter()
-            .enumerate()
-            .filter_map(|(index, path)| {
-                let lower = path.to_lowercase();
-                if query.is_empty() {
-                    return Some((1_u8, index));
-                }
-                let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
-                if name.starts_with(&query) {
-                    Some((0, index))
-                } else if lower.contains(&query) {
-                    Some((1, index))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut cache = self.file_match_cache.borrow_mut();
+        let first = self.project_files.first().map_or("", String::as_str);
+        let last = self.project_files.last().map_or("", String::as_str);
+        if cache.files_len != self.project_files.len()
+            || cache.first_file != first
+            || cache.last_file != last
+        {
+            cache.files_len = self.project_files.len();
+            first.clone_into(&mut cache.first_file);
+            last.clone_into(&mut cache.last_file);
+            cache.lower_paths = self
+                .project_files
+                .iter()
+                .map(|path| path.to_lowercase())
+                .collect();
+            cache.last_query = None;
+        }
+        if let Some((cached_query, cached_limit, cached_result)) = &cache.last_query {
+            if *cached_query == query && *cached_limit == limit {
+                return cached_result.clone();
+            }
+        }
+        let mut ranked = if query.is_empty() {
+            (0..cache.lower_paths.len().min(limit))
+                .map(|index| (1_u8, index))
+                .collect::<Vec<_>>()
+        } else {
+            cache
+                .lower_paths
+                .iter()
+                .enumerate()
+                .filter_map(|(index, lower)| {
+                    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+                    if name.starts_with(&query) {
+                        Some((0_u8, index))
+                    } else if lower.contains(&query) {
+                        Some((1_u8, index))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
         ranked.sort_by_key(|(rank, _)| *rank);
-        ranked
+        let result = ranked
             .into_iter()
             .take(limit)
             .map(|(_, index)| index)
-            .collect()
+            .collect::<Vec<_>>();
+        cache.last_query = Some((query, limit, result.clone()));
+        result
     }
 
     /// 按文件名优先、路径其次的规则过滤项目文件，最多返回 200 条。
@@ -2219,6 +2321,16 @@ impl ToyApp {
         let key = (root.clone(), id.to_string());
         self.scheduled_plan_turns.remove(&key);
         self.plans.remove(&key);
+        if let Ok(serialized_key) = serde_json::to_string(&key) {
+            if self
+                .settings
+                .session_selections
+                .remove(&serialized_key)
+                .is_some()
+            {
+                let _ = self.settings.save();
+            }
+        }
         remove_plan(&root, id);
         self.reload_sessions();
         if self.current_id.as_deref() == Some(id) {

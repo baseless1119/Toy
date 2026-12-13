@@ -267,11 +267,12 @@ fn compact_preview_chars(input: &str, max_chars: usize) -> String {
 }
 
 fn show_plan_card(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
+    let running = app.running;
     if let Some(plan) = app.current_plan() {
         let plan = plan.clone();
         if centered(ui, CHAT_MAX_WIDTH, |ui| {
             ui.push_id((&app.project_root, &app.current_id), |ui| {
-                plan_card(ui, &plan, t)
+                plan_card(ui, &plan, running, t)
             })
             .inner
         }) {
@@ -291,7 +292,8 @@ fn card_heading(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut egui::Ui)) 
         });
 }
 
-fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, t: &Tokens) -> bool {
+#[allow(clippy::too_many_lines)]
+fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, running: bool, t: &Tokens) -> bool {
     let completed = plan
         .steps
         .iter()
@@ -365,7 +367,15 @@ fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, t: &Tokens) -> bool {
                                     icons::paint(ui.painter(), rect, Icon::Check, t.success, 1.6);
                                 }
                                 PlanStepStatus::InProgress => {
-                                    egui::Spinner::new().color(t.accent).paint_at(ui, rect);
+                                    if running {
+                                        crate::ui::paint_activity_indicator(ui, rect, t.accent);
+                                    } else {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            4.6,
+                                            Stroke::new(1.5, t.accent),
+                                        );
+                                    }
                                 }
                                 PlanStepStatus::Pending => {
                                     ui.painter().circle_stroke(
@@ -902,7 +912,7 @@ fn tools_card(ui: &mut egui::Ui, tools: &[ToolView<'_>], salt: u64, t: &Tokens) 
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().circle_filled(rect.center(), 3.5, t.success);
                     } else {
-                        ui.add(egui::Spinner::new().size(theme::TEXT_SMALL).color(t.accent));
+                        crate::ui::activity_indicator(ui, theme::TEXT_SMALL, t.accent);
                     }
                     let title = RichText::new(if tools.len() == 1 {
                         let tool = &tools[0];
@@ -1027,7 +1037,7 @@ fn tool_row(ui: &mut egui::Ui, tool: &ToolView<'_>, id: egui::Id, t: &Tokens) {
                             ui.painter().circle_filled(rect.center(), 3.5, t.success);
                         }
                         None => {
-                            ui.add(egui::Spinner::new().size(theme::TEXT_SMALL).color(t.accent));
+                            crate::ui::activity_indicator(ui, theme::TEXT_SMALL, t.accent);
                         }
                     }
                     ui.label(
@@ -1290,22 +1300,17 @@ pub fn show_output_viewer(ctx: &egui::Context, t: &Tokens) {
         .resizable(true)
         .show(ctx, |ui| {
             card_scroll(ui, t);
-            egui::ScrollArea::vertical()
-                .id_salt("full_output")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    crate::markdown::code_panel(
-                        ui,
-                        if viewer.formatted.is_some() {
-                            "json"
-                        } else {
-                            &viewer.lang
-                        },
-                        viewer.formatted.as_deref().unwrap_or(&viewer.text),
-                        &viewer.text,
-                        t,
-                    );
-                });
+            crate::markdown::code_panel_virtualized(
+                ui,
+                if viewer.formatted.is_some() {
+                    "json"
+                } else {
+                    &viewer.lang
+                },
+                viewer.formatted.as_deref().unwrap_or(&viewer.text),
+                &viewer.text,
+                t,
+            );
         });
     if !open {
         ctx.data_mut(|data| data.remove::<OutputViewer>(output_viewer_id()));
@@ -1381,7 +1386,7 @@ fn render_live(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add_space(10.0);
     }
     if !turn.stream_text.is_empty() {
-        crate::markdown::render(ui, &turn.stream_text, t);
+        crate::markdown::render_streaming(ui, &turn.stream_text, t);
         let time = ui.input(|input| input.time);
         #[allow(clippy::cast_possible_truncation)]
         let alpha = if (time * 2.0) as i64 % 2 == 0 {

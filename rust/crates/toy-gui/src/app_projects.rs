@@ -133,6 +133,14 @@ impl ToyApp {
         self.settings
             .collapsed_projects
             .retain(|path| Path::new(path) != root);
+        self.settings.session_selections.retain(|key, _| {
+            serde_json::from_str::<crate::app::SessionKey>(key)
+                .map_or(true, |(project_root, _)| project_root != root)
+        });
+        self.plans
+            .retain(|key, _| key.0 != root || self.turns.contains_key(key));
+        self.input_drafts
+            .retain(|key, _| key.0 != root || self.turns.contains_key(key));
         // Removing a list entry never deletes a directory or cancels its workers.
         if self.project_root.as_deref() == Some(root) {
             self.save_input_draft();
@@ -155,6 +163,7 @@ impl ToyApp {
         self.archived_open = false;
         self.input.clear();
         self.project_files.clear();
+        self.project_files_scanned = false;
         self.file_scan_rx = None;
         self.checkpoint_count = 0;
         self.file_picker_open = false;

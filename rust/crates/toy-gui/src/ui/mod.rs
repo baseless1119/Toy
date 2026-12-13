@@ -9,10 +9,10 @@ pub mod topbar;
 #[cfg(test)]
 mod layout_tests;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Id, Response, Sense, Ui, Vec2,
+    self, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, Ui, Vec2,
 };
 
 use crate::theme::{self, Tokens};
@@ -21,6 +21,38 @@ pub use icons::Icon;
 
 pub const SIDEBAR_WIDTH: f32 = 268.0;
 pub const CHAT_MAX_WIDTH: f32 = 920.0;
+
+/// Paint a lightweight rotating arc throttled to ~12.5 FPS so spinners do not
+/// defeat repaint throttling and pin the entire chat UI at 60-144 FPS.
+pub fn paint_activity_indicator(ui: &Ui, rect: Rect, color: Color32) {
+    const SEGMENTS: usize = 12;
+    let time = ui.input(|input| input.time);
+    #[allow(clippy::cast_possible_truncation)]
+    let start_angle = (time * 5.0) as f32;
+    let radius = (rect.width().min(rect.height()) * 0.42).max(2.5);
+    let center = rect.center();
+    let sweep = std::f32::consts::TAU * 0.68;
+    let points: Vec<egui::Pos2> = (0..=SEGMENTS)
+        .map(|step| {
+            #[allow(clippy::cast_precision_loss)]
+            let angle = start_angle + sweep * (step as f32 / SEGMENTS as f32);
+            egui::pos2(
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            )
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(
+        points,
+        Stroke::new((radius * 0.32).clamp(1.4, 2.2), color),
+    ));
+    ui.ctx().request_repaint_after(Duration::from_millis(80));
+}
+
+pub fn activity_indicator(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_activity_indicator(ui, rect, color);
+}
 
 /// Fit by rendered width so CJK, Latin names and UI scaling share the same budget.
 pub fn fit_text(ui: &Ui, text: &str, width: f32, font: &FontId) -> String {

@@ -1,4 +1,5 @@
 target/
 target-windows/
+.omc/
 .omx/
 .toy/

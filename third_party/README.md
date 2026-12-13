@@ -49,29 +49,28 @@ are **not** copied into or redistributed with these archives.
 
 ## Current syntax and theme data (`lumis 0.19.5` / `lumis-core 6.2.0`)
 
-The CLI uses Lumis's complete default Tree-sitter language set and the Dracula
-terminal theme. Original license/notice files shipped in the resolved crates,
-including nested theme notice directories, are copied by the recursive inventory.
-Missing grammar/runtime parent texts are supplemented from the exact published
-VCS commits, not latest branches. Grammar definitions and highlight query assets
-are hash-bound where supplemented; generated native parsers remain bound by the
+The CLI enables a curated subset of 41 Tree-sitter languages in `lumis` (with
+`default-features = false` instead of `all-languages`) and the Dracula terminal
+theme. Original license/notice files shipped in the resolved crates, including
+nested theme notice directories, are copied by the recursive inventory. Missing
+grammar/runtime parent texts are supplemented from the exact published VCS
+commits, not latest branches. Grammar definitions and highlight query assets are
+hash-bound where supplemented; generated native parsers remain bound by the
 published crate checksums. No upstream generator was executed for the license
 inspection, and source-to-generated-parser reproducibility is not claimed.
 
-The current manifest has 38 exact-version supplements. This is not an inventory
-of 38 licenses: the actual dependency closure and every copied text/hash appear
+The current manifest has 24 exact-version supplements. This is not an inventory
+of 24 licenses: the actual dependency closure and every copied text/hash appear
 in `THIRD_PARTY_NOTICES.json`. Existing validator bounds and the strict
 `--require-license-texts` gate are unchanged. Theme/grammar review and applicable
 redistribution obligations still require a separate distribution decision;
 `legal_clearance` remains false.
 
-`tree-sitter-llvm 1.1.0` declares an unavailable
-`https://github.com/tree-sitter/tree-sitter-LLVM` repository. Its published commit
-`e886e094421f81037d72cee27a4e0b0067ed796b` is retrievable from the original author's
-`benwilliamgraham/tree-sitter-llvm` repository. The manifest records both facts;
-the published `Cargo.toml.orig` and `grammar.js` match that commit byte-for-byte.
-The MIT text is copied from that same commit, not an inferred license or a
-different revision. The declared repository/VCS identity validation is unchanged.
+Unused grammar supplement entries from the earlier `all-languages` set (including
+`tree-sitter-llvm 1.1.0`, whose published commit `e886e094421f81037d72cee27a4e0b0067ed796b`
+was retrieved from `benwilliamgraham/tree-sitter-llvm`) have been removed from
+`license-supplements.json` along with those grammars from `rust/Cargo.lock`; their
+historical vendored texts remain in source history under `third_party/licenses/`.
 
 ## Historical syntax and theme data (`syntect 5.3.0`)
 

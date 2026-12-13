@@ -1,5 +1,6 @@
 __pycache__/
 archive/
+.omc/
 .omx/
 .toy/
 .trae/

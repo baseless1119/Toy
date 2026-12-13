@@ -26,16 +26,35 @@ impl IncrementalSseParser {
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<SseEvent> {
         self.buffer.push_str(chunk);
         let mut events = Vec::new();
+        let mut cursor = 0;
 
-        while let Some(index) = self.buffer.find('\n') {
-            let mut line = self.buffer.drain(..=index).collect::<String>();
-            if line.ends_with('\n') {
-                line.pop();
+        while let Some(rel_index) = self.buffer[cursor..].find('\n') {
+            let line_end = cursor + rel_index;
+            let line = self.buffer[cursor..line_end].trim_end_matches('\r');
+            // Process borrowed slice directly instead of draining per line (avoids O(N^2) shifts).
+            let mut next_event = None;
+            if line.is_empty() {
+                next_event = self.take_event();
+            } else if !line.starts_with(':') {
+                let (field, value) = line.split_once(':').map_or((line, ""), |(field, value)| {
+                    let trimmed = value.strip_prefix(' ').unwrap_or(value);
+                    (field, trimmed)
+                });
+                match field {
+                    "event" => self.event_name = Some(value.to_owned()),
+                    "data" => self.data_lines.push(value.to_owned()),
+                    "id" => self.id = Some(value.to_owned()),
+                    "retry" => self.retry = value.parse::<u64>().ok(),
+                    _ => {}
+                }
             }
-            if line.ends_with('\r') {
-                line.pop();
+            if let Some(event) = next_event {
+                events.push(event);
             }
-            self.process_line(&line, &mut events);
+            cursor = line_end + 1;
+        }
+        if cursor > 0 {
+            self.buffer.drain(..cursor);
         }
 
         events

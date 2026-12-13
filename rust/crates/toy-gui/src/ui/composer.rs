@@ -529,7 +529,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                         format!(
                             "「{}」在后台生成中… {}",
                             turn.session_title,
-                            crate::ui::humanize_elapsed(app.elapsed_secs())
+                            crate::ui::humanize_elapsed(turn.started.elapsed().as_secs())
                         )
                     } else if !app.status.is_empty() {
                         app.status.clone()
@@ -551,8 +551,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                     )
                     .on_hover_text(hint);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let capacity = app.context_capacity();
-                        let percent = app.context_percent();
+                        let (capacity, percent) = app.context_usage_summary();
                         let usage = percent.map_or_else(
                             || format!("上下文 {}", format_tokens(app.context_tokens())),
                             |p| format!("上下文 {p:.0}%"),
@@ -601,17 +600,15 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
 
 fn composer_toolbar(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) -> bool {
     let mut submit = false;
+    let selected_settings = app.selected_settings();
     ui.horizontal_wrapped(|ui| {
         permission_switcher(app, ui, t);
         ui.menu_button("更多", |ui| {
-            redteam_switcher(app, ui, t);
+            redteam_switcher(app, ui, selected_settings.redteam_enabled, t);
             if ui
                 .button(format!(
                     "工具 · {}",
-                    tool_tier_label(
-                        app.settings.tool_tier,
-                        app.selected_settings().redteam_enabled
-                    )
+                    tool_tier_label(app.settings.tool_tier, selected_settings.redteam_enabled)
                 ))
                 .clicked()
             {
@@ -673,14 +670,13 @@ fn composer_toolbar(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) -> b
             if send_button(ui, enabled, t).on_hover_text(label).clicked() && enabled {
                 submit = true;
             }
-            model_switcher(app, ui, t);
+            model_switcher(app, ui, &selected_settings, t);
         });
     });
     submit
 }
 
-fn redteam_switcher(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
-    let enabled = app.selected_settings().redteam_enabled;
+fn redteam_switcher(app: &mut ToyApp, ui: &mut egui::Ui, enabled: bool, t: &theme::Tokens) {
     let response = redteam_chip(ui, enabled, t);
     if response.clicked() {
         app.set_redteam_enabled(!enabled);
@@ -799,8 +795,12 @@ enum ModelChoice {
 
 /// 输入框下方的模型快捷入口：显示当前模型，点开后可直接切换预设。
 #[allow(clippy::too_many_lines)]
-fn model_switcher(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
-    let selected_settings = app.selected_settings();
+fn model_switcher(
+    app: &mut ToyApp,
+    ui: &mut egui::Ui,
+    selected_settings: &crate::settings::Settings,
+    t: &theme::Tokens,
+) {
     let label = if selected_settings.model.trim().is_empty() {
         "模型 · 未设置".to_string()
     } else {
@@ -825,7 +825,7 @@ fn model_switcher(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
         format!(
             "{endpoint} · {}",
             model_label(
-                &selected_settings,
+                selected_settings,
                 endpoint,
                 &selected_settings.base_url,
                 &selected_settings.model

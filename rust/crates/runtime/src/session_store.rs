@@ -212,12 +212,8 @@ pub fn save_session_state(
     tree: &mut SessionTree,
 ) -> Result<Session, SessionError> {
     let path = session_path(project_root, id)?;
-    if let Some(title) = saved_title(&path)? {
-        let mut meta = tree.restore_session()?.meta;
-        meta.title = Some(title);
-        tree.update_metadata(meta)?;
-    }
-    let session = save_session_state_to_path(&path, tree)?;
+    let title_override = saved_title(&path)?;
+    let session = save_session_state_to_path_with_title(&path, tree, title_override)?;
     let stamps = session_file_stamps(&path);
     let summary = summary_from_session(id.to_owned(), &session);
     cache_session_summary(path, stamps, summary);
@@ -277,15 +273,28 @@ pub fn save_session_state_to_path(
     path: &Path,
     tree: &mut SessionTree,
 ) -> Result<Session, SessionError> {
+    save_session_state_to_path_with_title(path, tree, None)
+}
+
+fn save_session_state_to_path_with_title(
+    path: &Path,
+    tree: &mut SessionTree,
+    title_override: Option<String>,
+) -> Result<Session, SessionError> {
     let tree_path = session_tree_path_for(path)?;
+    // `restore_session` validates the full tree once; avoid re-validating a
+    // second/third time on metadata update and JSON serialization.
     let mut session = tree.restore_session()?;
     crate::conversation::validate_branch_context(&session)?;
+    if let Some(title) = title_override {
+        session.meta.title = Some(title);
+    }
     update_session_meta(&mut session);
     tree.set_meta(&session)?;
     write_state_file(
         &tree_path,
         &tree
-            .to_json()
+            .to_json_validated()
             .map_err(|error| SessionError::Format(error.to_string()))?,
     )?;
     write_state_file(path, &session.to_json().render())?;
