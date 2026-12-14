@@ -12,7 +12,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
             left: 16,
             right: 16,
             top: 9,
-            bottom: 8,
+            bottom: 9,
         }))
         .show(ui, |ui| {
             header(app, ui, &t);
@@ -28,6 +28,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                             |turn| format!("「{}」后台生成中", turn.session_title),
                         )
                 };
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     crate::ui::activity_indicator(ui, 12.0, t.accent);
                     let text = fit_text(
@@ -73,12 +74,19 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
             if clear_warning {
                 app.font_warning = None;
             }
+            let rect = ui.max_rect();
+            ui.painter().hline(
+                (rect.left() - 16.0)..=(rect.right() + 16.0),
+                rect.bottom() + 8.5,
+                Stroke::new(1.0_f32, t.border),
+            );
         });
 }
 
 #[allow(clippy::too_many_lines)]
 fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         let expanded = crate::ui::sidebar::expanded(app, ui.ctx());
         if icon_button(ui, Icon::Sidebar, expanded, t)
             .on_hover_text(if expanded {
@@ -104,11 +112,22 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
                 app.open_settings(0);
             }
         }
-        let title_width = (ui.available_width() - 146.0).max(0.0);
+        let right_reserve = if !app.running && app.checkpoint_count > 0 {
+            224.0
+        } else {
+            152.0
+        };
+        let title_width = (ui.available_width() - right_reserve).max(0.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(title_width, 34.0),
+            Vec2::new(title_width, 30.0),
             Layout::left_to_right(Align::Center),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if app.project_root.is_some() {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                    icons::paint(ui.painter(), icon_rect, Icon::Folder, t.text_faint, 1.4);
+                }
                 let name = app.project_root.as_ref().map_or_else(
                     || "未打开项目".to_string(),
                     |root| {
@@ -120,9 +139,9 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
                 );
                 let title = current_title(app);
                 let project_width = if title.is_some() {
-                    title_width * 0.4
+                    (title_width * 0.36).max(48.0)
                 } else {
-                    title_width
+                    (title_width - 24.0).max(0.0)
                 };
                 let label = fit_text(
                     ui,
@@ -133,27 +152,36 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
                 let response = ui.label(
                     RichText::new(label)
                         .size(theme::TEXT_UI)
-                        .strong()
-                        .color(t.text),
+                        .color(if title.is_some() { t.text_dim } else { t.text }),
                 );
                 response.on_hover_text(app.project_root.as_ref().map_or_else(
                     || "通过左侧文件夹按钮打开项目".to_string(),
                     |root| crate::projects::display_path(root),
                 ));
                 if let Some(title) = title {
-                    ui.label(RichText::new("·").color(t.text_faint));
+                    ui.label(
+                        RichText::new("/")
+                            .size(theme::TEXT_UI)
+                            .color(t.border_strong),
+                    );
                     let label = fit_text(
                         ui,
                         &title,
                         ui.available_width(),
                         &FontId::proportional(theme::TEXT_UI),
                     );
-                    ui.label(RichText::new(label).size(theme::TEXT_UI).color(t.text_dim))
-                        .on_hover_text(title);
+                    ui.label(
+                        RichText::new(label)
+                            .size(theme::TEXT_UI)
+                            .strong()
+                            .color(t.text),
+                    )
+                    .on_hover_text(title);
                 }
             },
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             let command = egui::Button::new(
                 RichText::new(command_label())
                     .size(theme::TEXT_SMALL)
@@ -162,8 +190,13 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
             .fill(t.bg_panel)
             .stroke(Stroke::new(1.0, t.border))
             .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(96.0, 34.0));
-            if ui.add(command).on_hover_text("打开命令面板").clicked() {
+            .min_size(Vec2::new(94.0, 30.0));
+            if ui
+                .add(command)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("打开命令面板")
+                .clicked()
+            {
                 app.palette_open = true;
                 app.palette_query.clear();
                 app.palette_index = 0;
@@ -188,9 +221,10 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
                 .fill(t.bg_panel)
                 .stroke(Stroke::new(1.0, t.border))
                 .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(70.0, 30.0));
+                .min_size(Vec2::new(68.0, 30.0));
                 if ui
                     .add(undo)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(format!(
                         "撤销本会话最近一次代码修改（共 {} 个检查点）",
                         app.checkpoint_count
@@ -206,9 +240,9 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
 
 fn command_label() -> &'static str {
     if cfg!(target_os = "macos") {
-        "⌘K  命令"
+        "⌘K 命令"
     } else {
-        "Ctrl+K  命令"
+        "Ctrl+K 命令"
     }
 }
 

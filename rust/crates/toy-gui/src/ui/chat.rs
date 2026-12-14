@@ -322,16 +322,6 @@ fn show_plan_card(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-fn card_heading(ui: &mut egui::Ui, t: &Tokens, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(t.bg_elevated)
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.horizontal(add);
-        });
-}
-
 #[allow(clippy::too_many_lines)]
 fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, running: bool, t: &Tokens) -> bool {
     let completed = plan
@@ -339,11 +329,12 @@ fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, running: bool, t: &Tokens) -
         .iter()
         .filter(|step| step.status == PlanStepStatus::Completed)
         .count();
+    let total = plan.steps.len().max(1);
     let mut clear = false;
     egui::Frame::new()
         .fill(t.bg_panel)
         .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -351,15 +342,21 @@ fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, running: bool, t: &Tokens) -
             let mut folded = ui
                 .data_mut(|d| d.get_persisted::<bool>(id))
                 .unwrap_or(completed == plan.steps.len());
-            card_heading(ui, t, |ui| {
-                if ui
-                    .small_button(if folded { "▶" } else { "▼" })
-                    .on_hover_text("折叠或展开执行计划")
-                    .clicked()
-                {
-                    folded = !folded;
-                    ui.data_mut(|d| d.insert_persisted(id, folded));
-                }
+            let mut close_clicked = false;
+            let header = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (chev_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                icons::paint(
+                    ui.painter(),
+                    chev_rect,
+                    if folded {
+                        Icon::ChevronRight
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    t.text_faint,
+                    1.5,
+                );
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 icons::paint(ui.painter(), rect, Icon::Sparkle, t.accent, 1.3);
                 ui.label(
@@ -373,6 +370,27 @@ fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, running: bool, t: &Tokens) -
                         .size(theme::TEXT_SMALL)
                         .color(t.text_dim),
                 );
+                // 迷你进度条
+                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 5.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_rect, CornerRadius::same(3), t.bg_elevated);
+                #[allow(clippy::cast_precision_loss)]
+                let ratio = (completed as f32 / total as f32).clamp(0.0, 1.0);
+                if ratio > 0.0 {
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new(bar_rect.width() * ratio, bar_rect.height()),
+                    );
+                    ui.painter().rect_filled(
+                        fill_rect,
+                        CornerRadius::same(3),
+                        if completed == plan.steps.len() {
+                            t.success
+                        } else {
+                            t.accent
+                        },
+                    );
+                }
                 if plan.auto_continue {
                     ui.label(
                         RichText::new("自动推进")
@@ -381,14 +399,24 @@ fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, running: bool, t: &Tokens) -
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if crate::ui::icon_button(ui, Icon::Close, false, t)
+                    if crate::ui::icon_button_sized(ui, Icon::Close, 24.0, t)
                         .on_hover_text("清除计划")
                         .clicked()
                     {
-                        clear = true;
+                        close_clicked = true;
                     }
                 });
             });
+            let toggle = ui.interact(header.response.rect, id.with("toggle"), Sense::click());
+            if close_clicked {
+                clear = true;
+            } else if toggle.clicked() {
+                folded = !folded;
+                ui.data_mut(|d| d.insert_persisted(id, folded));
+            }
+            toggle
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("折叠或展开执行计划");
             if folded {
                 return;
             }
@@ -398,6 +426,7 @@ fn plan_card(ui: &mut egui::Ui, plan: &SessionPlan, running: bool, t: &Tokens) -
                 .max_height(150.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     for (index, step) in plan.steps.iter().enumerate() {
                         ui.horizontal(|ui| {
                             let (rect, _) =
@@ -652,20 +681,20 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                 let panel = ui.max_rect();
                 let button_rect = Rect::from_center_size(
                     egui::pos2(panel.center().x, panel.bottom() - 26.0),
-                    Vec2::new(124.0, 30.0),
+                    Vec2::new(112.0, 30.0),
                 );
                 let response = ui.put(
                     button_rect,
                     egui::Button::new(
-                        RichText::new("跳到最新")
+                        RichText::new("↓  跳到最新")
                             .size(theme::TEXT_SMALL)
-                            .color(t.text_dim),
+                            .color(t.text),
                     )
-                    .fill(t.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, t.border))
-                    .corner_radius(CornerRadius::same(8)),
+                    .fill(t.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, t.border_strong))
+                    .corner_radius(CornerRadius::same(15)),
                 );
-                if response.clicked() {
+                if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     app.auto_scroll = true;
                     app.jump_to_latest = true;
                 }
@@ -685,6 +714,68 @@ fn apply_message_action(app: &mut ToyApp, action: Action) {
     }
 }
 
+fn thinking_card(ui: &mut egui::Ui, id: egui::Id, note: &str, t: &Tokens) {
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or_default::<bool>(id));
+    egui::Frame::new()
+        .fill(t.bg_panel)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let header = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (chev_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                icons::paint(
+                    ui.painter(),
+                    chev_rect,
+                    if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    t.text_faint,
+                    1.5,
+                );
+                ui.label(
+                    RichText::new("思考过程")
+                        .size(theme::TEXT_SMALL)
+                        .strong()
+                        .color(t.text_dim),
+                );
+                if !open {
+                    let preview = compact_preview_chars(note, 64);
+                    if !preview.is_empty() {
+                        ui.label(
+                            RichText::new(format!("·  {preview}"))
+                                .size(theme::TEXT_SMALL)
+                                .color(t.text_faint),
+                        );
+                    }
+                }
+            });
+            let toggle = ui.interact(header.response.rect, id.with("toggle"), Sense::click());
+            if toggle.clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_persisted(id, open));
+            }
+            toggle.on_hover_cursor(CursorIcon::PointingHand);
+            if open {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(note)
+                            .size(theme::TEXT_SMALL)
+                            .color(t.text_dim),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+        });
+    ui.add_space(6.0);
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_message(
     ui: &mut egui::Ui,
@@ -697,23 +788,26 @@ fn render_message(
     match message.role {
         MessageRole::User => {
             user_card(ui, &message.text, t);
-            message_actions(ui, message, t, action, false);
-            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                message_actions(ui, message, t, action, false);
+            });
+            ui.add_space(10.0);
         }
         MessageRole::Assistant => {
             egui::Frame::new()
-                .inner_margin(Margin::symmetric(0, 8))
+                .inner_margin(Margin::symmetric(0, 6))
                 .show(ui, |ui| {
                     if show_header {
                         assistant_header(ui, t);
                     }
                     ui.add_space(4.0);
                     if let Some(note) = &message.thinking {
-                        egui::CollapsingHeader::new("思考过程")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                ui.label(note);
-                            });
+                        thinking_card(
+                            ui,
+                            ui.make_persistent_id(("thinking", message.source_index)),
+                            note,
+                            t,
+                        );
                     }
                     if !message.text.trim().is_empty() {
                         crate::markdown::render_with_trailing_space(
@@ -744,12 +838,12 @@ fn render_message(
                         ui.label(
                             RichText::new(crate::ui::humanize_time(at))
                                 .size(theme::TEXT_SMALL)
-                                .color(t.text_dim),
+                                .color(t.text_faint),
                         );
                     }
                 });
             message_actions(ui, message, t, action, last_assistant);
-            ui.add_space(12.0);
+            ui.add_space(14.0);
         }
         MessageRole::System => memory_card(ui, message, t, action),
         MessageRole::Tool => {}
@@ -972,17 +1066,18 @@ fn tools_card(ui: &mut egui::Ui, tools: &[ToolView<'_>], salt: u64, t: &Tokens) 
     egui::Frame::new()
         .fill(t.bg_panel)
         .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(9, 5))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::symmetric(11, 7))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let card_id = ui.make_persistent_id(("tool_calls", salt));
             let folded_id = card_id.with("folded");
             let mut folded = ui
                 .data_mut(|d| d.get_persisted::<bool>(folded_id))
                 .unwrap_or(tools.len() == 1);
             {
-                card_heading(ui, t, |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                let header = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if has_error {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().circle_filled(rect.center(), 3.5, t.danger);
@@ -992,7 +1087,7 @@ fn tools_card(ui: &mut egui::Ui, tools: &[ToolView<'_>], salt: u64, t: &Tokens) 
                     } else {
                         crate::ui::activity_indicator(ui, theme::TEXT_SMALL, t.accent);
                     }
-                    let title = RichText::new(if tools.len() == 1 {
+                    let title_text = if tools.len() == 1 {
                         let tool = &tools[0];
                         let summary = if all_bash {
                             compact_preview_chars(&bash_command(tool.input), 256)
@@ -1002,34 +1097,37 @@ fn tools_card(ui: &mut egui::Ui, tools: &[ToolView<'_>], salt: u64, t: &Tokens) 
                         crate::ui::fit_text(
                             ui,
                             &format!("{} · {}", tool.name, summary),
-                            (ui.available_width() - 100.0).max(42.0),
+                            (ui.available_width() - 96.0).max(42.0),
                             &egui::FontId::proportional(theme::TEXT_SMALL),
                         )
                     } else if all_bash {
                         format!("bash · {} 个调用", tools.len())
                     } else {
                         format!("工具调用 · {} 个", tools.len())
-                    })
-                    .size(theme::TEXT_SMALL)
-                    .strong()
-                    .color(t.text);
-                    let arrow = if folded { "▶" } else { "▼" };
-                    if ui
-                        .button(format!("{arrow} {}", title.text()))
-                        .on_hover_text(if folded {
-                            "展开工具调用卡片"
-                        } else {
-                            "折叠工具调用卡片"
-                        })
-                        .clicked()
-                    {
-                        folded = !folded;
-                        ui.data_mut(|d| d.insert_persisted(folded_id, folded));
-                    }
+                    };
+                    ui.label(
+                        RichText::new(title_text)
+                            .size(theme::TEXT_SMALL)
+                            .strong()
+                            .color(t.text),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (chev_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        icons::paint(
+                            ui.painter(),
+                            chev_rect,
+                            if folded {
+                                Icon::ChevronRight
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            t.text_faint,
+                            1.5,
+                        );
                         if all_done && !has_error && all_bash {
                             let (rect, response) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
                             icons::paint(ui.painter(), rect, Icon::Check, t.success, 1.7);
                             response.on_hover_text("全部完成");
                             return;
@@ -1037,19 +1135,32 @@ fn tools_card(ui: &mut egui::Ui, tools: &[ToolView<'_>], salt: u64, t: &Tokens) 
                         let (label, color) = if has_error {
                             ("有失败", t.danger)
                         } else if all_done {
-                            ("全部完成", t.text_dim)
+                            ("完成", t.text_faint)
                         } else {
-                            ("运行中", t.text_dim)
+                            ("运行中", t.accent)
                         };
                         ui.label(RichText::new(label).size(theme::TEXT_SMALL).color(color));
                     });
                 });
-                ui.add_space(4.0);
+                let toggle =
+                    ui.interact(header.response.rect, card_id.with("toggle"), Sense::click());
+                if toggle.clicked() {
+                    folded = !folded;
+                    ui.data_mut(|d| d.insert_persisted(folded_id, folded));
+                }
+                toggle
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(if folded {
+                        "展开工具调用卡片"
+                    } else {
+                        "折叠工具调用卡片"
+                    });
             }
 
             if folded {
                 return;
             }
+            ui.add_space(6.0);
             if tools.len() > 1 {
                 ui.horizontal(|ui| {
                     let expand = ui.small_button("展开全部").clicked();
@@ -1401,18 +1512,21 @@ fn summarize_input(input: &str) -> String {
 
 fn user_card(ui: &mut egui::Ui, text: &str, t: &Tokens) {
     let width = ui.available_width();
-    egui::Frame::new()
-        .fill(t.user_bubble)
-        .corner_radius(12)
-        .inner_margin(Margin::symmetric(13, 10))
-        .show(ui, |ui| {
-            ui.set_max_width((width - 26.0).clamp(1.0, CHAT_MAX_WIDTH * 0.72));
-            ui.add(
-                egui::Label::new(RichText::new(text).size(theme::TEXT_BODY).color(t.text))
-                    .wrap()
-                    .halign(Align::LEFT),
-            );
-        });
+    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+        egui::Frame::new()
+            .fill(t.user_bubble)
+            .stroke(Stroke::new(1.0_f32, t.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_max_width((width - 28.0).clamp(1.0, CHAT_MAX_WIDTH * 0.72));
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(theme::TEXT_BODY).color(t.text))
+                        .wrap()
+                        .halign(Align::LEFT),
+                );
+            });
+    });
 }
 
 fn render_live(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -1421,7 +1535,7 @@ fn render_live(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     };
     if let Some(text) = &turn.pending_user {
         user_card(ui, text, t);
-        ui.add_space(20.0);
+        ui.add_space(16.0);
     }
 
     ui.horizontal(|ui| {
@@ -1437,21 +1551,12 @@ fn render_live(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(6.0);
 
     if !turn.stream_thinking.trim().is_empty() {
-        egui::CollapsingHeader::new(
-            RichText::new("思考过程")
-                .size(theme::TEXT_SMALL)
-                .color(t.text_dim),
-        )
-        .id_salt("live_thinking")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(&turn.stream_thinking)
-                    .italics()
-                    .size(theme::TEXT_SMALL)
-                    .color(t.text_dim),
-            );
-        });
+        thinking_card(
+            ui,
+            ui.make_persistent_id("live_thinking"),
+            &turn.stream_thinking,
+            t,
+        );
     }
 
     for (text, time) in &turn.live_phases {
@@ -1459,7 +1564,7 @@ fn render_live(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.label(
             RichText::new(crate::ui::humanize_time(*time))
                 .size(theme::TEXT_SMALL)
-                .color(t.text_dim),
+                .color(t.text_faint),
         );
         ui.add_space(10.0);
     }
@@ -1502,32 +1607,35 @@ fn render_live(app: &ToyApp, ui: &mut egui::Ui, t: &Tokens) {
 
 fn empty_state(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     let height = ui.available_height();
-    ui.add_space((height * 0.18).max(20.0));
+    ui.add_space((height * 0.16).max(20.0));
     centered(ui, CHAT_MAX_WIDTH, |ui| {
         ui.vertical_centered(|ui| {
-            logo(ui, 64.0, t.accent, t);
+            logo(ui, 60.0, t.accent, t);
             ui.add_space(18.0);
-            ui.label(RichText::new("开始使用 Toy").size(22.0).color(t.text));
+            ui.label(
+                RichText::new("开始使用 Toy")
+                    .size(24.0)
+                    .strong()
+                    .color(t.text),
+            );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("打开一个项目，Toy 会在该目录中读写文件、运行命令并完成任务。")
+                RichText::new("打开一个本地项目，Toy 会在该目录中阅读代码、编辑文件并运行命令。")
                     .size(theme::TEXT_UI)
                     .color(t.text_dim),
             );
             ui.add_space(18.0);
-            ui.label(
-                RichText::new("点击左侧设置按钮上方的文件夹图标打开项目")
-                    .size(theme::TEXT_SMALL)
-                    .color(t.text_faint),
-            );
+            if crate::ui::filled_button(ui, "打开项目", Vec2::new(132.0, 34.0), t).clicked() {
+                app.open_project_dialog();
+            }
             if !app.settings.recent_projects.is_empty() {
-                ui.add_space(16.0);
+                ui.add_space(22.0);
                 ui.label(
                     RichText::new("最近项目")
                         .size(theme::TEXT_SMALL)
                         .color(t.text_faint),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let recent = app.settings.recent_projects.clone();
                 for path in recent.iter().take(4) {
                     let label = std::path::Path::new(path)
@@ -1536,15 +1644,14 @@ fn empty_state(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(label)
-                                    .size(theme::TEXT_SMALL)
-                                    .color(t.text_dim),
+                                RichText::new(label).size(theme::TEXT_UI).color(t.text),
                             )
                             .fill(t.bg_panel)
                             .stroke(Stroke::new(1.0_f32, t.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(220.0, 32.0)),
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::new(260.0, 34.0)),
                         )
+                        .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(crate::projects::readable_path(path))
                         .clicked()
                     {
@@ -1558,48 +1665,89 @@ fn empty_state(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
 
 fn greeting(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     let height = ui.available_height();
-    ui.add_space((height * 0.16).max(16.0));
+    ui.add_space((height * 0.14).max(16.0));
     centered(ui, CHAT_MAX_WIDTH, |ui| {
         ui.vertical_centered(|ui| {
-            logo(ui, 52.0, t.accent, t);
-            ui.add_space(16.0);
-            ui.label(RichText::new("有什么可以帮你的？").size(24.0).color(t.text));
-            ui.add_space(8.0);
+            logo(ui, 56.0, t.accent, t);
+            ui.add_space(14.0);
             let project = app
                 .project_root
                 .as_ref()
                 .and_then(|root| root.file_name())
                 .map_or_else(String::new, |name| name.to_string_lossy().to_string());
+            if !project.is_empty() {
+                egui::Frame::new()
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(10, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("在 {project} 中对话"))
+                                .size(theme::TEXT_SMALL)
+                                .color(t.text_dim),
+                        );
+                    });
+                ui.add_space(10.0);
+            }
             ui.label(
-                RichText::new(format!("在 {project} 中对话，Toy 会自动使用工具完成任务"))
-                    .size(theme::TEXT_UI)
-                    .color(t.text_dim),
+                RichText::new("有什么可以帮你的？")
+                    .size(24.0)
+                    .strong()
+                    .color(t.text),
             );
             ui.add_space(22.0);
-            // 用“下一步”卡片代替空白欢迎页：参考 ChatGPT/Claude 的
-            // starter prompts，让新用户能立即开始，同时保留自由输入。
+            // 2x2 引导卡片：带图标、标题与说明副标题，居中排布。
+            let grid_width = ui.available_width().min(560.0);
+            let gap = 10.0;
+            let card_width = ((grid_width - gap) / 2.0).max(160.0);
+            let side = ((ui.available_width() - (card_width * 2.0 + gap)) / 2.0).max(0.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                starter_prompt(ui, app, t, "⌕", "了解项目", "介绍这个项目的结构和运行方式");
+                ui.add_space(side);
+                ui.spacing_mut().item_spacing.x = gap;
                 starter_prompt(
                     ui,
                     app,
                     t,
-                    "✓",
+                    card_width,
+                    Icon::Search,
+                    "了解项目",
+                    "快速梳理目录结构与运行方式",
+                    "介绍这个项目的结构和运行方式",
+                );
+                starter_prompt(
+                    ui,
+                    app,
+                    t,
+                    card_width,
+                    Icon::Check,
                     "检查代码",
+                    "排查潜在问题与可改进点",
                     "检查当前代码并列出可以改进的地方",
                 );
             });
-            ui.add_space(8.0);
+            ui.add_space(gap);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                starter_prompt(ui, app, t, "↗", "实现功能", "帮我实现一个新功能");
+                ui.add_space(side);
+                ui.spacing_mut().item_spacing.x = gap;
                 starter_prompt(
                     ui,
                     app,
                     t,
-                    "⚙",
+                    card_width,
+                    Icon::Sparkle,
+                    "实现功能",
+                    "编写新特性或重构现有代码",
+                    "帮我实现一个新功能",
+                );
+                starter_prompt(
+                    ui,
+                    app,
+                    t,
+                    card_width,
+                    Icon::Settings,
                     "修复问题",
+                    "定位报错原因并生成修复方案",
                     "帮我定位并修复当前项目中的问题",
                 );
             });
@@ -1607,24 +1755,74 @@ fn greeting(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn starter_prompt(
     ui: &mut egui::Ui,
     app: &mut ToyApp,
     t: &Tokens,
-    icon: &str,
+    width: f32,
+    icon: Icon,
     title: &str,
+    subtitle: &str,
     prompt: &str,
 ) {
-    let button = egui::Button::new(
-        egui::RichText::new(format!("{icon}  {title}"))
-            .size(theme::TEXT_SMALL)
-            .color(t.text_dim),
-    )
-    .fill(t.bg_panel)
-    .stroke(Stroke::new(1.0_f32, t.border))
-    .corner_radius(CornerRadius::same(10))
-    .min_size(Vec2::new(176.0, 38.0));
-    if ui.add(button).on_hover_text(prompt).clicked() {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::click());
+    let hovered = response.hovered();
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(12),
+        if hovered { t.bg_elevated } else { t.bg_panel },
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, if hovered { t.border_strong } else { t.border }),
+        egui::StrokeKind::Inside,
+    );
+    let badge_center = egui::pos2(rect.left() + 28.0, rect.center().y);
+    let badge_rect = Rect::from_center_size(badge_center, Vec2::splat(32.0));
+    ui.painter()
+        .rect_filled(badge_rect, CornerRadius::same(9), t.accent_soft);
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(badge_center, Vec2::splat(16.0)),
+        icon,
+        t.accent,
+        1.5,
+    );
+    let text_x = rect.left() + 54.0;
+    let text_max = (rect.right() - text_x - 12.0).max(20.0);
+    let title_fit = crate::ui::fit_text(
+        ui,
+        title,
+        text_max,
+        &egui::FontId::proportional(theme::TEXT_UI),
+    );
+    let subtitle_fit = crate::ui::fit_text(
+        ui,
+        subtitle,
+        text_max,
+        &egui::FontId::proportional(theme::TEXT_SMALL),
+    );
+    ui.painter().text(
+        egui::pos2(text_x, rect.center().y - 10.0),
+        egui::Align2::LEFT_CENTER,
+        title_fit,
+        egui::FontId::proportional(theme::TEXT_UI),
+        t.text,
+    );
+    ui.painter().text(
+        egui::pos2(text_x, rect.center().y + 10.0),
+        egui::Align2::LEFT_CENTER,
+        subtitle_fit,
+        egui::FontId::proportional(theme::TEXT_SMALL),
+        t.text_faint,
+    );
+    if response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(prompt)
+        .clicked()
+    {
         app.input = prompt.to_string();
         app.input_focused = true;
         ui.ctx().memory_mut(|memory| {
@@ -1634,15 +1832,18 @@ fn starter_prompt(
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn logo(ui: &mut egui::Ui, size: f32, color: Color32, _t: &Tokens) {
+fn logo(ui: &mut egui::Ui, size: f32, color: Color32, t: &Tokens) {
+    let halo = size + 16.0;
+    let (halo_rect, _) = ui.allocate_exact_size(Vec2::splat(halo), Sense::hover());
+    ui.painter()
+        .circle_filled(halo_rect.center(), halo * 0.5, t.accent_soft);
+    let rect = Rect::from_center_size(halo_rect.center(), Vec2::splat(size));
     if let Some(texture) = crate::icon::ui_icon_texture(ui.ctx()) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         egui::Image::new((texture.id(), texture.size_vec2()))
             .fit_to_exact_size(Vec2::splat(size))
             .paint_at(ui, rect);
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same((size * 0.24) as u8), color);
     icons::paint(

@@ -19,8 +19,8 @@ use crate::theme::{self, Tokens};
 
 pub use icons::Icon;
 
-pub const SIDEBAR_WIDTH: f32 = 268.0;
-pub const CHAT_MAX_WIDTH: f32 = 920.0;
+pub const SIDEBAR_WIDTH: f32 = 264.0;
+pub const CHAT_MAX_WIDTH: f32 = 880.0;
 
 /// Paint a lightweight rotating arc throttled to ~12.5 FPS so spinners do not
 /// defeat repaint throttling and pin the entire chat UI at 60-144 FPS.

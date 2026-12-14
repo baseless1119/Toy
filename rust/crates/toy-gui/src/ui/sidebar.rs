@@ -317,12 +317,13 @@ fn project_header(
 ) -> Option<ProjectAction> {
     let root = &project.root;
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
     let selected = app.project_root.as_ref() == Some(root);
-    if selected || response.contains_pointer() {
+    let hovered = response.contains_pointer();
+    if selected || hovered {
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(7),
+            CornerRadius::same(8),
             if selected {
                 t.accent_soft
             } else {
@@ -330,13 +331,13 @@ fn project_header(
             },
         );
     }
-    let center = rect.top() + 16.0;
+    let center = rect.center().y;
     let toggle_rect =
-        Rect::from_center_size(egui::pos2(rect.left() + 12.0, center), Vec2::splat(22.0));
+        Rect::from_center_size(egui::pos2(rect.left() + 12.0, center), Vec2::splat(20.0));
     let new_rect =
-        Rect::from_center_size(egui::pos2(rect.right() - 40.0, center), Vec2::splat(22.0));
+        Rect::from_center_size(egui::pos2(rect.right() - 36.0, center), Vec2::splat(22.0));
     let remove_rect =
-        Rect::from_center_size(egui::pos2(rect.right() - 13.0, center), Vec2::splat(22.0));
+        Rect::from_center_size(egui::pos2(rect.right() - 12.0, center), Vec2::splat(22.0));
     let toggle = crate::ui::icon_button_at(
         ui,
         toggle_rect,
@@ -356,69 +357,87 @@ fn project_header(
     });
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(egui::pos2(rect.left() + 33.0, center), Vec2::splat(14.0)),
+        Rect::from_center_size(egui::pos2(rect.left() + 31.0, center), Vec2::splat(14.0)),
         Icon::Folder,
         if selected { t.accent } else { t.text_dim },
         1.4,
     );
     let running = app.turns.keys().filter(|(path, _)| path == root).count();
+    let show_actions = hovered || selected;
+    let right_margin = if show_actions { 54.0 } else { 42.0 };
     let name = root.file_name().map_or_else(
         || crate::projects::display_path(root),
         |name| name.to_string_lossy().into_owned(),
     );
     ui.painter().text(
-        egui::pos2(rect.left() + 46.0, center),
+        egui::pos2(rect.left() + 44.0, center),
         Align2::LEFT_CENTER,
-        fit_title(ui, &name, (rect.width() - 148.0).max(10.0)),
+        fit_title(ui, &name, (rect.width() - 44.0 - right_margin).max(10.0)),
         FontId::proportional(theme::TEXT_UI),
-        t.text,
+        if selected || hovered {
+            t.text
+        } else {
+            t.text_dim
+        },
     );
-    let badge_pos = egui::pos2(rect.right() - 89.0, rect.top() + 7.0);
-    project_badge(
-        ui,
-        badge_pos,
-        &project.sessions.len().to_string(),
-        running > 0,
-        t,
-    );
-    let new = crate::ui::icon_button_at(
-        ui,
-        new_rect,
-        ui.make_persistent_id("new"),
-        Icon::Plus,
-        false,
-        t,
-    )
-    .on_hover_text("在此项目新建对话；其他会话继续运行");
-    let remove = crate::ui::icon_button_at(
-        ui,
-        remove_rect,
-        ui.make_persistent_id("remove"),
-        Icon::Close,
-        false,
-        t,
-    )
-    .on_hover_text("从列表移除，保留文件、会话和后台任务");
-    let action = if toggle.clicked() {
-        Some(ProjectAction::Toggle)
-    } else if new.clicked() {
-        Some(ProjectAction::NewSession)
-    } else if remove.clicked() {
-        Some(ProjectAction::Remove)
-    } else if response.clicked()
+
+    let mut action = None;
+    if toggle.clicked() {
+        action = Some(ProjectAction::Toggle);
+    }
+
+    if show_actions {
+        let new = crate::ui::icon_button_at(
+            ui,
+            new_rect,
+            ui.make_persistent_id("new"),
+            Icon::Plus,
+            false,
+            t,
+        )
+        .on_hover_text("在此项目新建对话；其他会话继续运行");
+        let remove = crate::ui::icon_button_at(
+            ui,
+            remove_rect,
+            ui.make_persistent_id("remove"),
+            Icon::Close,
+            false,
+            t,
+        )
+        .on_hover_text("从列表移除，保留文件、会话和后台任务");
+        if action.is_none() {
+            if new.clicked() {
+                action = Some(ProjectAction::NewSession);
+            } else if remove.clicked() {
+                action = Some(ProjectAction::Remove);
+            }
+        }
+    } else {
+        let count = project.sessions.len().to_string();
+        let badge_pos = egui::pos2(rect.right() - 36.0, center - 9.0);
+        project_badge(ui, badge_pos, &count, running > 0, t);
+    }
+
+    if action.is_none()
+        && response.clicked()
         && ![toggle_rect, new_rect, remove_rect].iter().any(|zone| {
-            ui.input(|input| {
-                input
-                    .pointer
-                    .hover_pos()
-                    .is_some_and(|pos| zone.contains(pos))
-            })
+            show_actions
+                && ui.input(|input| {
+                    input
+                        .pointer
+                        .hover_pos()
+                        .is_some_and(|pos| zone.contains(pos))
+                })
+        })
+        && !ui.input(|input| {
+            input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| toggle_rect.contains(pos))
         })
     {
-        Some(ProjectAction::Open)
-    } else {
-        None
-    };
+        action = Some(ProjectAction::Open);
+    }
     response
         .on_hover_text(crate::projects::display_path(root))
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -426,13 +445,14 @@ fn project_header(
 }
 
 fn project_badge(ui: &egui::Ui, pos: egui::Pos2, label: &str, running: bool, t: &Tokens) -> f32 {
-    let color = if running { t.accent } else { t.text_dim };
+    let color = if running { t.accent } else { t.text_faint };
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         FontId::proportional(theme::TEXT_SMALL),
         color,
     );
-    let width = galley.size().x + 27.0;
+    let extra = if running { 18.0 } else { 12.0 };
+    let width = (galley.size().x + extra).max(24.0);
     let rect = Rect::from_min_size(pos, Vec2::new(width, 18.0));
     ui.painter().rect_filled(
         rect,
@@ -443,23 +463,24 @@ fn project_badge(ui: &egui::Ui, pos: egui::Pos2, label: &str, running: bool, t: 
             t.bg_elevated
         },
     );
-    let icon_center = egui::pos2(pos.x + 10.0, rect.center().y);
     if running {
-        ui.painter().circle_filled(icon_center, 2.5, t.accent);
-    } else {
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(icon_center, Vec2::splat(11.0)),
-            Icon::Chat,
+        ui.painter()
+            .circle_filled(egui::pos2(pos.x + 8.0, rect.center().y), 2.5, t.accent);
+        ui.painter().galley(
+            egui::pos2(pos.x + 14.0, rect.center().y - galley.size().y / 2.0),
+            galley,
             color,
-            1.1,
+        );
+    } else {
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - galley.size().x / 2.0,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            color,
         );
     }
-    ui.painter().galley(
-        egui::pos2(pos.x + 19.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        color,
-    );
     width
 }
 
@@ -467,20 +488,20 @@ fn search_box(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     egui::Frame::new()
         .fill(t.bg_panel)
         .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(9, 5))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 icons::paint(ui.painter(), rect, Icon::Search, t.text_faint, 1.4);
-                ui.add_space(2.0);
+                ui.add_space(3.0);
                 ui.add(
                     TextEdit::singleline(&mut app.session_filter)
                         .id(egui::Id::new("session_search"))
                         .frame(egui::Frame::NONE)
                         .hint_text(
                             RichText::new("搜索项目或会话")
-                                .size(theme::TEXT_UI)
+                                .size(theme::TEXT_SMALL)
                                 .color(t.text_faint),
                         )
                         .desired_width(f32::INFINITY),
@@ -561,8 +582,8 @@ fn session_row(
             .rect_filled(rect, CornerRadius::same(8), t.accent_soft);
         ui.painter().rect_filled(
             Rect::from_min_size(
-                egui::pos2(rect.left() + 4.0, rect.center().y - 15.0),
-                Vec2::new(2.5, 30.0),
+                egui::pos2(rect.left() + 4.0, rect.center().y - 8.0),
+                Vec2::new(2.5, 16.0),
             ),
             CornerRadius::same(2),
             t.accent,

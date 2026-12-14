@@ -453,12 +453,12 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                 egui::Frame::new()
                     .fill(t.bg_panel)
                     .stroke(border)
-                    .corner_radius(CornerRadius::same(14))
+                    .corner_radius(CornerRadius::same(16))
                     .inner_margin(Margin {
-                        left: 12,
-                        right: 12,
-                        top: 8,
-                        bottom: 8,
+                        left: 14,
+                        right: 14,
+                        top: 10,
+                        bottom: 10,
                     })
                     .show(ui, |ui| {
                         let line_count = app.input.lines().count().max(1);
@@ -476,7 +476,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                                         .desired_width(f32::INFINITY)
                                         .hint_text(
                                             RichText::new("给 Toy 发送消息…")
-                                                .size(theme::TEXT_UI)
+                                                .size(theme::TEXT_BODY)
                                                 .color(t.text_faint),
                                         )
                                         .desired_rows(desired_rows),
@@ -485,7 +485,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                             .inner;
                         app.input_focused = response.has_focus();
 
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         submit |= composer_toolbar(app, ui, &t);
                     });
 
@@ -512,7 +512,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                             });
                     });
                 }
-                ui.add_space(5.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let hint = if app.running {
                         let elapsed = crate::ui::humanize_elapsed(app.elapsed_secs());
@@ -568,9 +568,9 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                                 .size(theme::TEXT_SMALL)
                                 .color(tone),
                         )
-                        .fill(t.bg_elevated)
+                        .fill(t.bg_panel)
                         .stroke(Stroke::new(1.0, t.border))
-                        .corner_radius(CornerRadius::same(10))
+                        .corner_radius(CornerRadius::same(11))
                         .min_size(Vec2::new(0.0, 22.0));
                         let menu = egui::menu::MenuButton::from_button(pill_button).ui(ui, |ui| {
                             ui.label(format!(
@@ -604,8 +604,18 @@ fn composer_toolbar(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) -> b
     let mut submit = false;
     let selected_settings = app.selected_settings();
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         permission_switcher(app, ui, t);
-        ui.menu_button("更多", |ui| {
+        let more_button = egui::Button::new(
+            RichText::new("更多")
+                .size(theme::TEXT_SMALL)
+                .color(t.text_dim),
+        )
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(0.0, 28.0));
+        egui::menu::MenuButton::from_button(more_button).ui(ui, |ui| {
             redteam_switcher(app, ui, selected_settings.redteam_enabled, t);
             if ui
                 .button(format!(
@@ -660,6 +670,7 @@ fn composer_toolbar(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) -> b
             }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if app.running && stop_button(ui, t).clicked() {
                 app.cancel_active_turn();
             }
@@ -708,7 +719,13 @@ fn permission_switcher(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
         runtime::PermissionMode::ReadOnly => "权限 · 只读",
         runtime::PermissionMode::Prompt => "权限 · 每次确认",
     };
-    ui.menu_button(permission_label(label, app.permission_mode, t), |ui| {
+    let button =
+        egui::Button::new(permission_label(label, app.permission_mode, t).size(theme::TEXT_SMALL))
+            .fill(t.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, t.border))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 28.0));
+    let menu = egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
         ui.set_min_width(190.0);
         ui.label(
             RichText::new("工具权限（后续新任务）")
@@ -748,6 +765,7 @@ fn permission_switcher(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
             "完全放行（包括高风险命令）",
         );
     });
+    menu.0.on_hover_cursor(CursorIcon::PointingHand);
 }
 
 fn permission_option(
@@ -1011,7 +1029,7 @@ fn apply_model_choice(app: &mut ToyApp, choice: &ModelChoice) {
 }
 
 fn send_button(ui: &mut egui::Ui, enabled: bool, t: &theme::Tokens) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let fill = if !enabled {
         t.bg_elevated
     } else if response.hovered() {
@@ -1019,10 +1037,10 @@ fn send_button(ui: &mut egui::Ui, enabled: bool, t: &theme::Tokens) -> egui::Res
     } else {
         t.accent
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(15), fill);
     icons::paint(
         ui.painter(),
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
         Icon::Send,
         if enabled {
             egui::Color32::WHITE
@@ -1041,18 +1059,18 @@ fn send_button(ui: &mut egui::Ui, enabled: bool, t: &theme::Tokens) -> egui::Res
 }
 
 fn stop_button(ui: &mut egui::Ui, t: &theme::Tokens) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(9), t.danger_soft);
+        .rect_filled(rect, CornerRadius::same(15), t.danger_soft);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(9),
+        CornerRadius::same(15),
         Stroke::new(1.0_f32, t.danger),
         egui::StrokeKind::Inside,
     );
     icons::paint(
         ui.painter(),
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
         Icon::Stop,
         t.danger,
         1.0,

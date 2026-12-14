@@ -79,6 +79,12 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                     }
                 });
             });
+            let rect = ui.max_rect();
+            ui.painter().hline(
+                (rect.left() - 18.0)..=(rect.right() + 18.0),
+                rect.bottom() + 9.5,
+                Stroke::new(1.0_f32, t.border),
+            );
         });
 
     egui::Panel::left("settings_nav")
