@@ -9,7 +9,7 @@ pub const TEXT_SMALL: f32 = 12.0;
 pub const TEXT_UI: f32 = 13.0;
 pub const TEXT_BODY: f32 = 14.0;
 
-pub const ACCENT: Color32 = Color32::from_rgb(78, 140, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(91, 141, 239);
 
 /// Design tokens shared by every screen. Kept in one place so the visual
 /// language stays consistent between dark and light mode.
@@ -38,45 +38,46 @@ pub struct Tokens {
 pub fn tokens(mode: ThemeMode) -> Tokens {
     match mode {
         ThemeMode::Dark => Tokens {
-            // 低饱和冷灰（Slate）层级：侧栏最深，主画布次之，卡片与浮层逐级抬升。
-            bg_app: Color32::from_rgb(22, 24, 29),
-            bg_sidebar: Color32::from_rgb(17, 19, 24),
-            bg_panel: Color32::from_rgb(29, 32, 39),
-            bg_elevated: Color32::from_rgb(38, 42, 52),
-            border: Color32::from_rgb(47, 52, 64),
-            border_strong: Color32::from_rgb(66, 73, 89),
-            text: Color32::from_rgb(233, 237, 244),
-            text_dim: Color32::from_rgb(166, 175, 190),
-            text_faint: Color32::from_rgb(118, 127, 145),
+            // Warm Obsidian / Graphite 层级：侧栏最深，主画布次之，卡片与浮层逐级柔和抬升。
+            bg_app: Color32::from_rgb(23, 24, 28),
+            bg_sidebar: Color32::from_rgb(18, 19, 22),
+            bg_panel: Color32::from_rgb(31, 33, 39),
+            bg_elevated: Color32::from_rgb(40, 43, 51),
+            border: Color32::from_rgb(44, 48, 58),
+            border_strong: Color32::from_rgb(62, 68, 82),
+            text: Color32::from_rgb(236, 238, 242),
+            text_dim: Color32::from_rgb(157, 164, 178),
+            text_faint: Color32::from_rgb(107, 114, 128),
             accent: ACCENT,
-            accent_hover: Color32::from_rgb(107, 161, 255),
-            accent_soft: Color32::from_rgba_unmultiplied(78, 140, 255, 36),
-            success: Color32::from_rgb(63, 185, 80),
-            warning: Color32::from_rgb(210, 153, 34),
-            danger: Color32::from_rgb(248, 81, 73),
-            danger_soft: Color32::from_rgba_unmultiplied(248, 81, 73, 30),
-            user_bubble: Color32::from_rgb(33, 41, 56),
-            code_bg: Color32::from_rgb(15, 17, 22),
+            accent_hover: Color32::from_rgb(116, 160, 247),
+            accent_soft: Color32::from_rgba_unmultiplied(91, 141, 239, 32),
+            success: Color32::from_rgb(74, 194, 107),
+            warning: Color32::from_rgb(227, 179, 65),
+            danger: Color32::from_rgb(244, 94, 88),
+            danger_soft: Color32::from_rgba_unmultiplied(244, 94, 88, 28),
+            user_bubble: Color32::from_rgb(35, 40, 54),
+            code_bg: Color32::from_rgb(17, 18, 22),
         },
         ThemeMode::Light => Tokens {
-            bg_app: Color32::from_rgb(255, 255, 255),
-            bg_sidebar: Color32::from_rgb(247, 248, 250),
+            // Warm Ceramic / Paper 层级：柔和浅灰画布衬托纯白浮起卡片，减少刺眼感。
+            bg_app: Color32::from_rgb(251, 251, 252),
+            bg_sidebar: Color32::from_rgb(244, 245, 247),
             bg_panel: Color32::from_rgb(255, 255, 255),
-            bg_elevated: Color32::from_rgb(242, 244, 247),
-            border: Color32::from_rgb(229, 231, 235),
-            border_strong: Color32::from_rgb(208, 213, 221),
-            text: Color32::from_rgb(31, 41, 55),
-            text_dim: Color32::from_rgb(75, 85, 99),
-            text_faint: Color32::from_rgb(107, 114, 128),
-            accent: Color32::from_rgb(47, 111, 235),
-            accent_hover: Color32::from_rgb(29, 91, 216),
-            accent_soft: Color32::from_rgba_unmultiplied(47, 111, 235, 24),
-            success: Color32::from_rgb(26, 127, 55),
-            warning: Color32::from_rgb(191, 135, 0),
-            danger: Color32::from_rgb(209, 36, 47),
-            danger_soft: Color32::from_rgba_unmultiplied(209, 36, 47, 18),
-            user_bubble: Color32::from_rgb(238, 243, 255),
-            code_bg: Color32::from_rgb(223, 231, 243),
+            bg_elevated: Color32::from_rgb(239, 240, 244),
+            border: Color32::from_rgb(229, 231, 236),
+            border_strong: Color32::from_rgb(207, 212, 222),
+            text: Color32::from_rgb(24, 28, 36),
+            text_dim: Color32::from_rgb(82, 90, 104),
+            text_faint: Color32::from_rgb(132, 140, 154),
+            accent: Color32::from_rgb(59, 111, 224),
+            accent_hover: Color32::from_rgb(44, 94, 204),
+            accent_soft: Color32::from_rgba_unmultiplied(59, 111, 224, 22),
+            success: Color32::from_rgb(26, 136, 68),
+            warning: Color32::from_rgb(188, 132, 12),
+            danger: Color32::from_rgb(212, 46, 54),
+            danger_soft: Color32::from_rgba_unmultiplied(212, 46, 54, 18),
+            user_bubble: Color32::from_rgb(238, 243, 253),
+            code_bg: Color32::from_rgb(243, 244, 248),
         },
     }
 }
@@ -92,23 +93,23 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
     });
 
     ctx.all_styles_mut(|style| {
-        style.animation_time = 0.12;
+        style.animation_time = 0.14;
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.menu_margin = Margin::same(8);
+        style.spacing.menu_margin = Margin::same(6);
         style.spacing.interact_size.y = 28.0;
-        style.spacing.indent = 16.0;
+        style.spacing.indent = 14.0;
         // 紧凑悬浮细滚动条，减少桌面端视觉笨重感。
         style.spacing.scroll = egui::style::ScrollStyle {
             floating: true,
-            bar_width: 8.0,
-            floating_width: 6.0,
-            floating_allocated_width: 10.0,
+            bar_width: 7.0,
+            floating_width: 5.0,
+            floating_allocated_width: 9.0,
             handle_min_length: 24.0,
             dormant_background_opacity: 0.0,
-            active_background_opacity: 0.15,
-            interact_background_opacity: 0.25,
-            interact_handle_opacity: 0.9,
+            active_background_opacity: 0.12,
+            interact_background_opacity: 0.2,
+            interact_handle_opacity: 0.85,
             ..egui::style::ScrollStyle::thin()
         };
         style.text_styles = [
@@ -164,21 +165,13 @@ fn build_visuals(mode: ThemeMode) -> Visuals {
     widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_dim);
     widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    widgets.inactive.bg_fill = if mode == ThemeMode::Dark {
-        Color32::from_rgb(38, 42, 50)
-    } else {
-        Color32::from_rgb(238, 241, 245)
-    };
+    widgets.inactive.bg_fill = t.bg_panel;
     widgets.inactive.weak_bg_fill = t.bg_elevated;
     widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.border);
     widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text);
     widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    widgets.hovered.bg_fill = if mode == ThemeMode::Dark {
-        Color32::from_rgb(46, 51, 61)
-    } else {
-        Color32::from_rgb(232, 237, 247)
-    };
+    widgets.hovered.bg_fill = t.bg_elevated;
     widgets.hovered.weak_bg_fill = t.bg_elevated;
     widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.border_strong);
     widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text);
