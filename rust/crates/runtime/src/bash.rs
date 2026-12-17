@@ -230,7 +230,7 @@ async fn execute_bash_async_with_context(
         if !exited {
             if let Some(status) = child.try_wait()? {
                 exited = true;
-                exit_code = status.code();
+                exit_code = exit_code_from_status(status);
             }
         }
         // Keep observing cancellation even if the shell has exited while a
@@ -281,6 +281,21 @@ async fn execute_bash_async_with_context(
         persisted_output_size: None,
         sandbox_status: Some(sandbox_status),
     })
+}
+
+fn exit_code_from_status(status: std::process::ExitStatus) -> Option<i32> {
+    if let Some(code) = status.code() {
+        return Some(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(|signal| 128 + signal)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 async fn read_command_pipe(
@@ -741,5 +756,29 @@ mod tests {
         let on_disk = std::fs::read(&log_path).expect("full disk spool");
         assert_eq!(on_disk.len(), 256);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_terminated_process_reports_128_plus_signal() {
+        let _guard = crate::test_env_lock();
+        let output = execute_bash(BashCommandInput {
+            command: String::from("kill -9 $$"),
+            timeout: Some(5_000),
+            description: None,
+            run_in_background: Some(false),
+            dangerously_disable_sandbox: Some(true),
+            namespace_restrictions: None,
+            isolate_network: None,
+            filesystem_mode: None,
+            allowed_mounts: None,
+        })
+        .expect("bash command should execute");
+
+        assert_eq!(output.exit_code, Some(137), "{output:?}");
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("exit_code:137")
+        );
     }
 }
