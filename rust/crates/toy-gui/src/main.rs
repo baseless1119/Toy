@@ -14,9 +14,11 @@ mod test_support;
 mod theme;
 mod tray;
 mod ui;
+mod updater;
 mod worker;
 
 fn main() -> eframe::Result<()> {
+    updater::cleanup_old_binary();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([900.0, 560.0])
