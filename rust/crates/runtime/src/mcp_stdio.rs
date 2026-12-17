@@ -492,13 +492,21 @@ impl McpServerManager {
 
     pub async fn shutdown(&mut self) -> Result<(), McpServerManagerError> {
         let server_names = self.servers.keys().cloned().collect::<Vec<_>>();
+        let mut first_error = None;
         for server_name in server_names {
             let server = self.server_mut(&server_name)?;
             if let Some(process) = server.process.as_mut() {
-                process.shutdown().await?;
+                if let Err(error) = process.shutdown().await {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
             server.process = None;
             server.initialized = false;
+        }
+        if let Some(error) = first_error {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -945,10 +953,16 @@ impl McpStdioProcess {
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
+        const SHUTDOWN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+        let _ = self.stdin.shutdown().await;
         if self.child.try_wait()?.is_none() {
-            self.child.kill().await?;
+            let _ = self.child.kill().await;
         }
-        let _ = self.child.wait().await?;
+        if let Ok(wait_result) =
+            tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, self.child.wait()).await
+        {
+            let _ = wait_result?;
+        }
         Ok(())
     }
 }

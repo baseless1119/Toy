@@ -273,6 +273,7 @@ fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
     directories.reverse();
 
     let mut files = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
     for dir in directories {
         for candidate in [
             dir.join("TOY.md"),
@@ -280,10 +281,26 @@ fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
             dir.join(".toy").join("TOY.md"),
             dir.join(".toy").join("instructions.md"),
         ] {
+            let dedupe_key = canonical_dedupe_key(&candidate);
+            if !seen_paths.insert(dedupe_key) {
+                continue;
+            }
             push_context_file(&mut files, candidate)?;
         }
     }
     Ok(dedupe_instruction_files(files))
+}
+
+fn canonical_dedupe_key(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
 }
 
 fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Result<()> {

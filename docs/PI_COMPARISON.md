@@ -34,3 +34,17 @@ Pi 的“最小可扩展”目标不要求每个产品都内置 sub-agent、plan
 5. **多 writer 保护（暂不前置）**：用户确认目前不需要多宿主共写同一会话；若将来需要，提升为立即前置任务。需要同时考虑 OS 锁的持有周期、陈旧快照 lost update、路径别名、删除与迁移，单次保存短锁或临时文件唯一命名不够。未实现前继续禁止多进程共享写入。
 6. **可靠持久化与其他宿主**：Feishu canonical 磁盘生命周期首片已完成，唯一 worker 串行处理路由／turn／`/new`，完整树恢复，保存失败保留内存，回复失败不重跑；仍无用户取消、全量事件消费或持久输入账本，见 [FEISHU.md](FEISHU.md)。双文件恢复/断电、较细粒度 checkpoint、history/cursor 与 wire deadline 按真实调用需求单独设计。
 7. **资源优先级/信任诊断、依赖维护、远端核验**持续开展；外部扩展能力需独立安全设计。本地测试通过不代表 GitHub CI/Dependabot 已确认。
+
+## 增量对照：Pi 1.5.2 → 1.10.0（2026-12-17）
+
+核验 `earendil-works/pi` 近期发布（v1.5.2 ～ v1.10.0）中对 Toy 具有直接工程价值的改进点：
+
+| 主题 | Pi 近期更新 | Toy 现状与本次落地 |
+| --- | --- | --- |
+| 信号终止退出码 | `pi.exec` 被信号杀死时返回 `128 + signal`（如 SIGKILL=137、SIGTERM=143），而非丢失或返回 0（#12088） | **已落地**：`runtime/src/bash.rs` 新增 `exit_code_from_status`，Unix 下信号终止规范化为 `128 + signal` 并写入 `return_code_interpretation` |
+| MCP Stdio 关闭防挂死 | 子进程残留管道持有者时关闭限时约 2.5s 放弃，避免退出/重载卡死（#12749） | **已落地**：`runtime/src/mcp_stdio.rs` 为 `McpStdioProcess::shutdown` 增加先关 stdin + `2.5s` 超时上限，且 `McpServerManager::shutdown` 不再因单个服务失败中断其余服务清理 |
+| Provider 重试与溢出分类 | 补齐 Socket 错误码（`ECONNRESET`/`EPIPE`/`ETIMEDOUT`）、`upstream SSE stream failed`、`MALFORMED_RESPONSE`、Bedrock `Too many tokens, please wait` 限流误判、请求体超限 `decoded body exceeds`（#12128/#12574/#12605/#12622/#12625） | **已落地**：`toy-gui/src/client.rs` 补全瞬态重试特征、区分 Bedrock 限流与上下文溢出、补充请求体超限溢出判定及回归单测 |
+| 指令文件软链接/大小写去重 | `AGENTS.md` 经软链接或 Windows 大小写路径重复加载两次（#13004/#13027） | **已落地**：`runtime/src/prompt.rs` 在 `discover_instruction_files` 中按 canonical 路径（Windows 忽略大小写）前置去重 |
+| System Prompt 模型名 | 在系统提示中注明当前模型并在切换模型时保持同步（v1.9.1/v1.10.0） | **已核验**：Toy 的 GUI / CLI / Feishu 均已通过 `with_model_name` 注入当前模型 |
+| 待后续规划 | 延迟/异步 MCP 命名空间（`registerPendingNamespace`）、长对话虚拟化行缓存进一步提速、MCP 无状态协议 `2026-07-28`、原目录丢失会话的「继续 / Fork / 取消」恢复流 | 列为下一阶段可选演进项，按真实使用场景逐步推进 |
+

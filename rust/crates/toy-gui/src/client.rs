@@ -295,8 +295,19 @@ const TRANSIENT_BODY_MARKERS: &[&str] = &[
     "timeout",
     "connection",
     "broken pipe",
+    "reset by peer",
+    "econnreset",
+    "epipe",
+    "etimedout",
+    "econnrefused",
     "network",
     "http error",
+    "upstream_error",
+    "upstream sse stream failed",
+    "malformed_response",
+    "throttling",
+    "too many requests",
+    "too many tokens, please wait",
 ];
 
 /// 鉴权/权限失败特征：这类错误等待无法恢复，必须立即失败。
@@ -399,11 +410,21 @@ pub(crate) fn is_context_overflow_message(message: &str) -> bool {
         "context limit exceeded:",
         "request_too_large",
         "context_length_exceeded",
+        "maximum context length",
         "exceeds the maximum number of tokens",
-        "too many tokens",
+        "decoded body exceeds",
+        "payload too large",
         "returned 413",
     ];
     let lower = message.to_ascii_lowercase();
+    // Amazon Bedrock 限流会返回 "Too many tokens, please wait before trying again"，
+    // 属于临时限流而非上下文溢出，不能误判成需要压缩历史。
+    if lower.contains("too many tokens, please wait") || lower.contains("throttling") {
+        return false;
+    }
+    if lower.contains("too many tokens") {
+        return true;
+    }
     MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
@@ -983,6 +1004,28 @@ mod retry_tests {
         assert!(is_context_overflow_message(
             "anthropic api returned 413 Payload Too Large: {\"error\":\"too many tokens\"}"
         ));
+        assert!(is_context_overflow_message(
+            "gateway error: decoded body exceeds 50331648 bytes"
+        ));
+        assert!(!is_transient_error(&error(
+            "gateway error: decoded body exceeds 50331648 bytes"
+        )));
+    }
+
+    #[test]
+    fn socket_gateway_malformed_and_bedrock_throttling_are_transient() {
+        assert!(is_transient_error(&error("read ECONNRESET")));
+        assert!(is_transient_error(&error("write EPIPE")));
+        assert!(is_transient_error(&error("connect ETIMEDOUT")));
+        assert!(is_transient_error(&error(
+            "upstream_error: upstream SSE stream failed"
+        )));
+        assert!(is_transient_error(&error(
+            "Provider stopped with: MALFORMED_RESPONSE"
+        )));
+        let bedrock = "Too many tokens, please wait before trying again";
+        assert!(!is_context_overflow_message(bedrock));
+        assert!(is_transient_error(&error(bedrock)));
     }
 
     #[test]
