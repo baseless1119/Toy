@@ -681,18 +681,41 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                 let panel = ui.max_rect();
                 let button_rect = Rect::from_center_size(
                     egui::pos2(panel.center().x, panel.bottom() - 26.0),
-                    Vec2::new(112.0, 30.0),
+                    Vec2::new(108.0, 30.0),
                 );
-                let response = ui.put(
+                let response = ui.interact(
                     button_rect,
-                    egui::Button::new(
-                        RichText::new("↓  跳到最新")
-                            .size(theme::TEXT_SMALL)
-                            .color(t.text),
-                    )
-                    .fill(t.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, t.border_strong))
-                    .corner_radius(CornerRadius::same(15)),
+                    ui.make_persistent_id("jump_to_latest_pill"),
+                    Sense::click(),
+                );
+                let hovered = response.hovered();
+                ui.painter().rect_filled(
+                    button_rect,
+                    CornerRadius::same(15),
+                    if hovered { t.bg_elevated } else { t.bg_panel },
+                );
+                ui.painter().rect_stroke(
+                    button_rect,
+                    CornerRadius::same(15),
+                    Stroke::new(1.0_f32, t.border_strong),
+                    egui::StrokeKind::Inside,
+                );
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        egui::pos2(button_rect.left() + 20.0, button_rect.center().y),
+                        Vec2::splat(13.0),
+                    ),
+                    Icon::ArrowDown,
+                    t.text,
+                    1.6,
+                );
+                ui.painter().text(
+                    egui::pos2(button_rect.left() + 32.0, button_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "跳到最新",
+                    egui::FontId::proportional(theme::TEXT_SMALL),
+                    t.text,
                 );
                 if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     app.auto_scroll = true;
@@ -737,6 +760,8 @@ fn thinking_card(ui: &mut egui::Ui, id: egui::Id, note: &str, t: &Tokens) {
                     t.text_faint,
                     1.5,
                 );
+                let (spark_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                icons::paint(ui.painter(), spark_rect, Icon::Sparkle, t.accent, 1.4);
                 ui.label(
                     RichText::new("思考过程")
                         .size(theme::TEXT_SMALL)
@@ -1087,6 +1112,19 @@ fn tools_card(ui: &mut egui::Ui, tools: &[ToolView<'_>], salt: u64, t: &Tokens) 
                     } else {
                         crate::ui::activity_indicator(ui, theme::TEXT_SMALL, t.accent);
                     }
+                    let (tool_icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    icons::paint(
+                        ui.painter(),
+                        tool_icon_rect,
+                        if all_bash {
+                            Icon::Terminal
+                        } else {
+                            Icon::Wrench
+                        },
+                        t.text_dim,
+                        1.4,
+                    );
                     let title_text = if tools.len() == 1 {
                         let tool = &tools[0];
                         let summary = if all_bash {
@@ -1710,7 +1748,7 @@ fn greeting(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                     app,
                     t,
                     card_width,
-                    Icon::Search,
+                    Icon::Compass,
                     "了解项目",
                     "快速梳理目录结构与运行方式",
                     "介绍这个项目的结构和运行方式",
@@ -1720,7 +1758,7 @@ fn greeting(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                     app,
                     t,
                     card_width,
-                    Icon::Check,
+                    Icon::Shield,
                     "检查代码",
                     "排查潜在问题与可改进点",
                     "检查当前代码并列出可以改进的地方",
@@ -1735,7 +1773,7 @@ fn greeting(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                     app,
                     t,
                     card_width,
-                    Icon::Sparkle,
+                    Icon::Code,
                     "实现功能",
                     "编写新特性或重构现有代码",
                     "帮我实现一个新功能",
@@ -1745,7 +1783,7 @@ fn greeting(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                     app,
                     t,
                     card_width,
-                    Icon::Settings,
+                    Icon::Wrench,
                     "修复问题",
                     "定位报错原因并生成修复方案",
                     "帮我定位并修复当前项目中的问题",

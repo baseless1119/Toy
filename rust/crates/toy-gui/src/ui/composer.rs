@@ -564,7 +564,7 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                             _ => t.text_dim,
                         };
                         let pill_button = egui::Button::new(
-                            RichText::new(format!("●  {usage}"))
+                            RichText::new(format!("    {usage}"))
                                 .size(theme::TEXT_SMALL)
                                 .color(tone),
                         )
@@ -587,6 +587,22 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                                 ui.close();
                             }
                         });
+                        let gauge_center =
+                            egui::pos2(menu.0.rect.left() + 12.0, menu.0.rect.center().y);
+                        let fraction = percent.map_or(0.0, |p| p / 100.0);
+                        let ring_color = match percent {
+                            Some(p) if p >= 90.0 => t.danger,
+                            Some(p) if p >= 75.0 => t.warning,
+                            _ => t.accent,
+                        };
+                        icons::paint_ring_gauge(
+                            ui.painter(),
+                            gauge_center,
+                            4.5,
+                            fraction,
+                            t.border_strong,
+                            ring_color,
+                        );
                         menu.0
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(format!("{usage}（点击查看详情或手动压缩）"));
@@ -719,12 +735,13 @@ fn permission_switcher(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
         runtime::PermissionMode::ReadOnly => "权限 · 只读",
         runtime::PermissionMode::Prompt => "权限 · 每次确认",
     };
-    let button =
-        egui::Button::new(permission_label(label, app.permission_mode, t).size(theme::TEXT_SMALL))
-            .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, t.border))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(0.0, 28.0));
+    let button = egui::Button::new(
+        permission_label(&format!("    {label}"), app.permission_mode, t).size(theme::TEXT_SMALL),
+    )
+    .fill(t.bg_elevated)
+    .stroke(Stroke::new(1.0_f32, t.border))
+    .corner_radius(CornerRadius::same(8))
+    .min_size(Vec2::new(0.0, 28.0));
     let menu = egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
         ui.set_min_width(190.0);
         ui.label(
@@ -765,6 +782,21 @@ fn permission_switcher(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
             "完全放行（包括高风险命令）",
         );
     });
+    let shield_color = if app.permission_mode == runtime::PermissionMode::DangerFullAccess {
+        t.warning
+    } else {
+        t.text_dim
+    };
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(
+            egui::pos2(menu.0.rect.left() + 14.0, menu.0.rect.center().y),
+            Vec2::splat(13.0),
+        ),
+        Icon::Shield,
+        shield_color,
+        1.5,
+    );
     menu.0.on_hover_cursor(CursorIcon::PointingHand);
 }
 
@@ -852,82 +884,92 @@ fn model_switcher(
             )
         )
     };
+    let fitted = crate::ui::fit_text(
+        ui,
+        &label,
+        (ui.available_width() - 328.0).clamp(80.0, 220.0),
+        &egui::FontId::proportional(theme::TEXT_SMALL),
+    );
     let button = egui::Button::new(
-        RichText::new(crate::ui::fit_text(
-            ui,
-            &label,
-            (ui.available_width() - 310.0).clamp(80.0, 220.0),
-            &egui::FontId::proportional(theme::TEXT_SMALL),
-        ))
-        .size(theme::TEXT_SMALL)
-        .color(t.text_dim),
+        RichText::new(format!("    {fitted}"))
+            .size(theme::TEXT_SMALL)
+            .color(t.text_dim),
     )
     .fill(t.bg_panel)
     .stroke(Stroke::new(1.0_f32, t.border))
     .corner_radius(CornerRadius::same(8))
     .min_size(Vec2::new(0.0, 28.0));
 
-    let choice = egui::menu::MenuButton::from_button(button)
-        .ui(ui, |ui| {
-            ui.set_min_width(300.0);
-            let mut choice = None;
-            for (index, preset) in PRESETS.iter().enumerate() {
-                if app.settings.preset_removed(preset.name) {
-                    continue;
+    let menu = egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        ui.set_min_width(300.0);
+        let mut choice = None;
+        for (index, preset) in PRESETS.iter().enumerate() {
+            if app.settings.preset_removed(preset.name) {
+                continue;
+            }
+            let extra = app
+                .settings
+                .builtin_models
+                .get(preset.name)
+                .map_or("", String::as_str);
+            ui.menu_button(preset.name, |ui| {
+                for model in model_ids(preset.model, extra) {
+                    if ui
+                        .button(model_label(
+                            &app.settings,
+                            preset.name,
+                            preset.base_url,
+                            model,
+                        ))
+                        .on_hover_text(model)
+                        .clicked()
+                    {
+                        choice = Some(ModelChoice::Builtin(index, model.into()));
+                        ui.close();
+                    }
                 }
-                let extra = app
-                    .settings
-                    .builtin_models
-                    .get(preset.name)
-                    .map_or("", String::as_str);
-                ui.menu_button(preset.name, |ui| {
-                    for model in model_ids(preset.model, extra) {
-                        if ui
-                            .button(model_label(
-                                &app.settings,
-                                preset.name,
-                                preset.base_url,
-                                model,
-                            ))
-                            .on_hover_text(model)
-                            .clicked()
-                        {
-                            choice = Some(ModelChoice::Builtin(index, model.into()));
-                            ui.close();
-                        }
+            });
+        }
+        for (index, preset) in app.settings.custom_presets.iter().enumerate() {
+            ui.menu_button(&preset.name, |ui| {
+                for model in model_ids(&preset.model, &preset.additional_models) {
+                    if ui
+                        .button(model_label(
+                            &app.settings,
+                            &preset.name,
+                            &preset.base_url,
+                            model,
+                        ))
+                        .on_hover_text(model)
+                        .clicked()
+                    {
+                        choice = Some(ModelChoice::Custom(index, model.into()));
+                        ui.close();
                     }
-                });
-            }
-            for (index, preset) in app.settings.custom_presets.iter().enumerate() {
-                ui.menu_button(&preset.name, |ui| {
-                    for model in model_ids(&preset.model, &preset.additional_models) {
-                        if ui
-                            .button(model_label(
-                                &app.settings,
-                                &preset.name,
-                                &preset.base_url,
-                                model,
-                            ))
-                            .on_hover_text(model)
-                            .clicked()
-                        {
-                            choice = Some(ModelChoice::Custom(index, model.into()));
-                            ui.close();
-                        }
-                    }
-                });
-            }
-            ui.separator();
-            if menu_item(ui, "管理模型与接口…", false, t) {
-                choice = Some(ModelChoice::OpenSettings);
-            }
-            if choice.is_some() {
-                ui.close();
-            }
-            choice
-        })
-        .1
-        .and_then(|response| response.inner);
+                }
+            });
+        }
+        ui.separator();
+        if menu_item(ui, "管理模型与接口…", false, t) {
+            choice = Some(ModelChoice::OpenSettings);
+        }
+        if choice.is_some() {
+            ui.close();
+        }
+        choice
+    });
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(
+            egui::pos2(menu.0.rect.left() + 14.0, menu.0.rect.center().y),
+            Vec2::splat(13.0),
+        ),
+        Icon::Cpu,
+        t.text_dim,
+        1.4,
+    );
+    menu.0.on_hover_cursor(CursorIcon::PointingHand);
+    let choice = menu.1.and_then(|response| response.inner);
 
     let Some(choice) = choice else {
         return;

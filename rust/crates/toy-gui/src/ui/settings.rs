@@ -17,13 +17,13 @@ use crate::ui::icon_button;
 use crate::ui::icons::{self, Icon};
 
 const SECTIONS: &[(&str, Icon)] = &[
-    ("接口", Icon::Settings),
+    ("接口", Icon::Plug),
     ("上下文与回复", Icon::Sparkle),
     ("设定", Icon::Edit),
     ("外观", Icon::Sun),
-    ("工具", Icon::Folder),
+    ("工具", Icon::Wrench),
     ("MCP", Icon::Branch),
-    ("关于", Icon::Chat),
+    ("关于", Icon::Info),
 ];
 
 /// 项目内可编辑的助手设定文件，顺序与 runtime 的读取顺序一致。
@@ -2586,11 +2586,16 @@ fn render_updater_status(
 
     if let Some(info) = snap.info.as_ref() {
         if !info.available {
-            ui.label(
-                RichText::new(format!("✓ 当前已是最新版本（{}）", info.current))
-                    .size(theme::TEXT_SMALL)
-                    .color(t.success),
-            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (check_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                icons::paint(ui.painter(), check_rect, Icon::Check, t.success, 1.7);
+                ui.label(
+                    RichText::new(format!("当前已是最新版本（{}）", info.current))
+                        .size(theme::TEXT_SMALL)
+                        .color(t.success),
+                );
+            });
             ui.add_space(8.0);
             return;
         }

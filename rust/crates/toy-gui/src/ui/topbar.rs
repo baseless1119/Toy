@@ -182,18 +182,7 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let command = egui::Button::new(
-                RichText::new(command_label())
-                    .size(theme::TEXT_SMALL)
-                    .color(t.text_dim),
-            )
-            .fill(t.bg_panel)
-            .stroke(Stroke::new(1.0, t.border))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(94.0, 30.0));
-            if ui
-                .add(command)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
+            if topbar_pill_button(ui, Icon::Search, command_label(), t)
                 .on_hover_text("打开命令面板")
                 .clicked()
             {
@@ -212,30 +201,62 @@ fn header(app: &mut ToyApp, ui: &mut egui::Ui, t: &theme::Tokens) {
                     app.status = "已复制整段对话".to_string();
                 }
             }
-            if !app.running && app.checkpoint_count > 0 {
-                let undo = egui::Button::new(
-                    RichText::new("撤销改动")
-                        .size(theme::TEXT_SMALL)
-                        .color(t.text_dim),
-                )
-                .fill(t.bg_panel)
-                .stroke(Stroke::new(1.0, t.border))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(68.0, 30.0));
-                if ui
-                    .add(undo)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+            if !app.running
+                && app.checkpoint_count > 0
+                && topbar_pill_button(ui, Icon::Undo, "撤销改动", t)
                     .on_hover_text(format!(
                         "撤销本会话最近一次代码修改（共 {} 个检查点）",
                         app.checkpoint_count
                     ))
                     .clicked()
-                {
-                    app.undo_last_file_checkpoint();
-                }
+            {
+                app.undo_last_file_checkpoint();
             }
         });
     });
+}
+
+fn topbar_pill_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    t: &theme::Tokens,
+) -> egui::Response {
+    let font = FontId::proportional(theme::TEXT_SMALL);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, t.text_dim);
+    let width = galley.size().x + 36.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    let hovered = response.hovered();
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(8),
+        if hovered { t.bg_elevated } else { t.bg_panel },
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, if hovered { t.border_strong } else { t.border }),
+        egui::StrokeKind::Inside,
+    );
+    let fg = if hovered { t.text } else { t.text_dim };
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 15.0, rect.center().y),
+            Vec2::splat(13.0),
+        ),
+        icon,
+        fg,
+        1.5,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn command_label() -> &'static str {
