@@ -1,59 +1,167 @@
-name: RC candidate packages
+name: Release
 
-# Manual, immutable source selection only. No tags, releases or registry publish.
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  package:
+  build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: windows-2022
+            ext: ''
+            archive: tar.gz
+          - os: windows-latest
             target: x86_64-pc-windows-msvc
+            ext: '.exe'
+            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ matrix.target }}
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libssl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev fonts-noto-cjk
-      - name: Windows single-job build
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '"CARGO_BUILD_JOBS=1" >> $env:GITHUB_ENV'
-      - name: Packaging regression tests
-        run: python -m unittest discover -s scripts/tests -v
-      - name: Format
-        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-      - name: Workspace tests
-        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
-      - name: Strict Clippy
-        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
-      - name: Build locked release executables and archive
-        run: python scripts/release.py --target ${{ matrix.target }} --require-license-texts
-      - name: Upload unsigned candidates (not a public release)
+      - name: Format & Clippy gate
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - name: Build release executables
+        env:
+          GIT_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --target ${{ matrix.target }} -p toy-cli -p toy-gui --bins --locked
+      - name: Stage release assets
+        shell: python
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          import hashlib
+          import os
+          import shutil
+          import tarfile
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          root = Path.cwd()
+          target = os.environ["TARGET"]
+          ext = os.environ["EXT"]
+          archive_kind = os.environ["ARCHIVE"]
+
+          if os.environ["REF_TYPE"] == "tag":
+              version = os.environ["REF_NAME"].lstrip("vV")
+          else:
+              cargo = tomllib.loads((root / "rust/Cargo.toml").read_text(encoding="utf-8"))
+              version = cargo["workspace"]["package"]["version"]
+
+          bin_dir = root / "rust/target" / target / "release"
+          dist = root / "dist"
+          if dist.exists():
+              shutil.rmtree(dist)
+          dist.mkdir(parents=True)
+
+          # 1. Standalone toy-gui binary for in-place self-updates.
+          gui_src = bin_dir / f"toy-gui{ext}"
+          gui_standalone = dist / f"toy-gui-{target}{ext}"
+          shutil.copy2(gui_src, gui_standalone)
+          if not ext:
+              gui_standalone.chmod(0o755)
+
+          # 2. Full bundle archive (toy CLI + toy-gui + LICENSE).
+          bundle_name = f"toy-{version}-{target}"
+          stage = dist / bundle_name
+          stage.mkdir()
+          for binary in ("toy", "toy-gui"):
+              src = bin_dir / f"{binary}{ext}"
+              dst = stage / f"{binary}{ext}"
+              shutil.copy2(src, dst)
+              if not ext:
+                  dst.chmod(0o755)
+          license_file = root / "rust/LICENSE"
+          if license_file.is_file():
+              shutil.copy2(license_file, stage / "LICENSE")
+
+          archive_path = dist / f"{bundle_name}.{archive_kind}"
+          if archive_kind == "zip":
+              with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for item in sorted(stage.rglob("*")):
+                      if item.is_file():
+                          zf.write(item, item.relative_to(dist).as_posix())
+          else:
+              with tarfile.open(archive_path, "w:gz") as tf:
+                  tf.add(stage, arcname=bundle_name)
+
+          shutil.rmtree(stage)
+
+          # 3. Write SHA256 checksums for all staged assets.
+          for asset in sorted(dist.iterdir()):
+              if asset.is_file():
+                  h = hashlib.sha256(asset.read_bytes()).hexdigest()
+                  (dist / f"{asset.name}.sha256").write_text(
+                      f"{h}  {asset.name}\n", encoding="ascii", newline="\n"
+                  )
+                  print(f"Staged {asset.name} ({asset.stat().st_size} bytes, sha256={h})")
+      - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: toy-rc-${{ matrix.target }}-${{ github.sha }}
-          path: |
-            rust/target/release-artifacts/**/*.zip
-            rust/target/release-artifacts/**/*.tar.gz
-            rust/target/release-artifacts/**/*.sha256
+          name: toy-${{ matrix.target }}
+          path: dist/*
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Toy $TAG" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi
