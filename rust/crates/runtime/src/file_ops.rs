@@ -20,6 +20,8 @@ pub struct TextFilePayload {
     pub start_line: usize,
     #[serde(rename = "totalLines")]
     pub total_lines: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,6 +134,8 @@ pub struct GrepSearchOutput {
 const IGNORED_SEARCH_DIRS: &[&str] = &[".git", "target", "node_modules", ".toy"];
 const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8192;
+const DEFAULT_MAX_READ_OUTPUT_BYTES: usize = 512 * 1024;
+const DEFAULT_MAX_READ_LINE_BYTES: usize = 16 * 1024;
 
 pub fn read_file(
     path: &str,
@@ -148,6 +152,27 @@ pub fn read_file_in(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> io::Result<ReadFileOutput> {
+    read_file_in_bounded(
+        cwd,
+        path,
+        offset,
+        limit,
+        DEFAULT_MAX_READ_OUTPUT_BYTES,
+        DEFAULT_MAX_READ_LINE_BYTES,
+    )
+}
+
+/// Reads a slice of a UTF-8 file while capping both total returned bytes and
+/// single-line byte length (protecting context windows from minified files).
+/// Remaining lines are still scanned for exact `total_lines` and UTF-8 validity.
+pub fn read_file_in_bounded(
+    cwd: &Path,
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    max_output_bytes: usize,
+    max_line_bytes: usize,
+) -> io::Result<ReadFileOutput> {
     let absolute_path = normalize_path_in(cwd, path)?;
     let mut reader = BufReader::new(fs::File::open(&absolute_path)?);
     let start = offset.unwrap_or(0);
@@ -156,21 +181,45 @@ pub fn read_file_in(
     let mut line = String::new();
     let mut total_lines = 0;
     let mut num_lines = 0;
+    let mut truncated = false;
+    let mut output_capped = false;
     // Keep only the requested slice and one reusable line buffer. Scan the
     // remaining lines for totalLines and UTF-8 validation, as before.
     while reader.read_line(&mut line)? != 0 {
-        if total_lines >= start && num_lines < limit {
+        if !output_capped && total_lines >= start && num_lines < limit {
             if line.ends_with('\n') {
                 line.pop();
                 if line.ends_with('\r') {
                     line.pop();
                 }
             }
-            if num_lines > 0 {
-                selected.push('\n');
+            let rendered_line = if line.len() > max_line_bytes {
+                truncated = true;
+                truncate_line_utf8(&line, max_line_bytes)
+            } else {
+                line.clone()
+            };
+            let separator = usize::from(num_lines > 0);
+            if num_lines > 0
+                && selected
+                    .len()
+                    .saturating_add(separator + rendered_line.len())
+                    > max_output_bytes
+            {
+                truncated = true;
+                output_capped = true;
+            } else if num_lines == 0 && rendered_line.len() > max_output_bytes {
+                truncated = true;
+                output_capped = true;
+                selected.push_str(&truncate_line_utf8(&rendered_line, max_output_bytes));
+                num_lines += 1;
+            } else {
+                if num_lines > 0 {
+                    selected.push('\n');
+                }
+                selected.push_str(&rendered_line);
+                num_lines += 1;
             }
-            selected.push_str(&line);
-            num_lines += 1;
         }
         total_lines += 1;
         line.clear();
@@ -185,8 +234,20 @@ pub fn read_file_in(
             num_lines,
             start_line: start_index.saturating_add(1),
             total_lines,
+            truncated,
         },
     })
+}
+
+fn truncate_line_utf8(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [line truncated; {} bytes]", &line[..end], line.len())
 }
 
 pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
@@ -958,6 +1019,29 @@ mod tests {
         );
         assert!(hunks[0].lines.iter().any(|l| l == "-row-25"));
         assert!(hunks[0].lines.iter().any(|l| l == "+row-25-edited"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_file_in_bounded_caps_output_and_long_utf8_lines() {
+        let dir = temp_path("bounded-read");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("minified.txt");
+        let content = format!("{}\nsecond-line\nthird-line\n", "汉".repeat(30));
+        fs::write(&file, &content).unwrap();
+
+        let output = super::read_file_in_bounded(&dir, "minified.txt", None, None, 55, 20).unwrap();
+        assert!(output.file.truncated);
+        assert_eq!(output.file.total_lines, 3);
+        assert!(output.file.content.contains("[line truncated; 90 bytes]"));
+        assert!(output.file.num_lines >= 1 && output.file.num_lines < 3);
+
+        let full =
+            super::read_file_in_bounded(&dir, "minified.txt", Some(1), Some(2), 100, 100).unwrap();
+        assert!(!full.file.truncated);
+        assert_eq!(full.file.content, "second-line\nthird-line");
+        assert_eq!(full.file.total_lines, 3);
 
         let _ = fs::remove_dir_all(dir);
     }
