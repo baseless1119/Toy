@@ -283,81 +283,13 @@ const STREAM_MAX_RETRIES: u32 = 5;
 /// 一轮请求内重试等待的总时长上限，避免临时错误风暴导致长时间白等。
 const STREAM_RETRY_TOTAL_BUDGET: Duration = Duration::from_secs(600);
 
-/// 正文中出现即视为过载/网络抖动的特征（不区分大小写）。
-/// 反代可能用 403 携带这类正文表示繁忙，因此不能仅凭状态码判定。
-const TRANSIENT_BODY_MARKERS: &[&str] = &[
-    "busy",
-    "overloaded",
-    "rate limit",
-    "temporarily",
-    "繁忙",
-    "timed out",
-    "timeout",
-    "connection",
-    "broken pipe",
-    "reset by peer",
-    "econnreset",
-    "epipe",
-    "etimedout",
-    "econnrefused",
-    "network",
-    "http error",
-    "upstream_error",
-    "upstream sse stream failed",
-    "malformed_response",
-    "throttling",
-    "too many requests",
-    "too many tokens, please wait",
-];
-
-/// 鉴权/权限失败特征：这类错误等待无法恢复，必须立即失败。
-const AUTH_FAILURE_MARKERS: &[&str] = &[
-    "returned 401",
-    "returned 403",
-    "authentication_error",
-    "permission_error",
-    "invalid api key",
-    "invalid_api_key",
-    "invalid x-api-key",
-    "unauthorized",
-];
-
-/// 从 api 错误文本（形如 `anthropic api returned 502 ...`）解析 HTTP 状态码。
-fn returned_status(lower_message: &str) -> Option<u16> {
-    let tail = lower_message.split_once("returned ")?.1;
-    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
+pub(crate) use api::{
+    is_context_overflow_message, is_gateway_turn_timeout_message, is_remote_thread_lost_message,
+    reported_context_limit,
+};
 
 fn is_transient_error(error: &RuntimeError) -> bool {
-    let message = error.to_string();
-    if message.contains("已停止生成") || message.contains("请求已超时") || message.contains("取消")
-    {
-        return false;
-    }
-    if is_context_overflow_message(&message) || is_gateway_turn_timeout_message(&message) {
-        return false;
-    }
-    let lower = message.to_ascii_lowercase();
-    let transient_body = TRANSIENT_BODY_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker));
-    // 鉴权/权限失败且正文没有过载特征：立即失败，不重试。
-    if !transient_body
-        && AUTH_FAILURE_MARKERS
-            .iter()
-            .any(|marker| lower.contains(marker))
-    {
-        return false;
-    }
-    if transient_body {
-        return true;
-    }
-    match returned_status(&lower) {
-        // 529 是 Anthropic 的 overloaded，与 5xx 同属可重试过载。
-        Some(status) => matches!(status, 408 | 409 | 429 | 500 | 502 | 503 | 504 | 529),
-        None => false,
-    }
+    api::is_transient_error_message(&error.to_string())
 }
 
 /// 第 attempt 次重试的基础退避（指数增长，封顶）。
@@ -372,80 +304,6 @@ fn jittered_delay(base: Duration) -> Duration {
         .map_or(0, |elapsed| elapsed.subsec_nanos());
     let half = base / 2;
     half + half.mul_f64(f64::from(nanos % 1000) / 1000.0)
-}
-
-/// 上游会话线程已耗尽模型上下文窗口的错误特征。这类错误无法靠等待恢复：
-/// 必须压缩本地历史，或让 Codex 网关重建远端线程。
-pub(crate) fn reported_context_limit(message: &str) -> Option<u32> {
-    let lower = message.to_ascii_lowercase();
-    let number = if let Some((_, tail)) = lower.split_once("context limit exceeded:") {
-        tail.split(['.', '\n'])
-            .next()?
-            .split(',')
-            .find_map(|field| {
-                let (name, value) = field.split_once('=')?;
-                (name.trim() == "context").then_some(value)
-            })?
-    } else {
-        lower
-            .split_once("input exceeds the context limit (")?
-            .1
-            .split_once(" tokens)")?
-            .0
-    };
-    number
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|n| (1000..=100_000_000).contains(n))
-}
-
-pub(crate) fn is_context_overflow_message(message: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "ran out of room in the model's context window",
-        "remote compact task",
-        "prompt is too long",
-        "input is too long",
-        "input exceeds the context limit",
-        "context limit exceeded:",
-        "request_too_large",
-        "context_length_exceeded",
-        "maximum context length",
-        "exceeds the maximum number of tokens",
-        "decoded body exceeds",
-        "payload too large",
-        "returned 413",
-    ];
-    let lower = message.to_ascii_lowercase();
-    // Amazon Bedrock 限流会返回 "Too many tokens, please wait before trying again"，
-    // 属于临时限流而非上下文溢出，不能误判成需要压缩历史。
-    if lower.contains("too many tokens, please wait") || lower.contains("throttling") {
-        return false;
-    }
-    if lower.contains("too many tokens") {
-        return true;
-    }
-    MARKERS.iter().any(|marker| lower.contains(marker))
-}
-
-/// 网关重启或线程过期：旧远端线程不存在，重建线程并重放历史即可恢复。
-pub(crate) fn is_remote_thread_lost_message(message: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "unknown thread",
-        "thread not found",
-        "no such thread",
-        "unknown session",
-        "session not found",
-        "thread has expired",
-        "session has expired",
-    ];
-    let lower = message.to_ascii_lowercase();
-    MARKERS.iter().any(|marker| lower.contains(marker))
-}
-
-/// 网关等待 Codex 本轮完成超时：本轮可能仍在远端执行，必须换新线程重试。
-pub(crate) fn is_gateway_turn_timeout_message(message: &str) -> bool {
-    message.contains("Timed out waiting for the Codex turn")
 }
 
 fn has_payload(events: &[AssistantEvent]) -> bool {

@@ -181,3 +181,141 @@ fn cancelled_or_closed_folder_picker_keeps_the_current_project() {
     assert!(!app.open_project_open);
     assert!(app.open_project_error.is_none());
 }
+
+#[test]
+fn relocating_missing_project_migrates_pending_sessions_and_preserves_order() {
+    let first = Project::new();
+    let relocated = Project::new();
+    let last = Project::new();
+    let missing = first.0.join("gone-project");
+    let mut app = app(&first);
+    app.settings.recent_projects = vec![
+        first.0.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+        last.0.to_string_lossy().into_owned(),
+    ];
+    app.load_project_list();
+
+    let mut pending_session = runtime::Session::new();
+    pending_session
+        .messages
+        .push(runtime::ConversationMessage::user_text(
+            "unsaved pending body needle",
+        ));
+    let pending_tree = runtime::SessionTree::from_linear_session(&pending_session);
+    app.session_cache
+        .remember_failure(&missing, "pending-1", pending_tree);
+    assert_eq!(app.session_cache.pending_count_for(&missing), 1);
+
+    app.begin_relocate_project(&missing);
+    assert_eq!(
+        app.pending_relocate_project.as_deref(),
+        Some(missing.as_path())
+    );
+    assert!(app.open_project_open);
+
+    // Invalid destination must preserve the missing entry and pending session.
+    assert!(!app.relocate_project(&missing, &first.0.join("still-missing")));
+    assert_eq!(app.session_cache.pending_count_for(&missing), 1);
+    assert!(app.projects.iter().any(|project| project.root == missing));
+    assert!(app.open_project_error.is_some());
+
+    // Valid destination migrates the pending session and replaces the slot in place.
+    assert!(app.relocate_project(&missing, &relocated.0));
+    let relocated_canon = relocated.0.canonicalize().unwrap();
+    assert_eq!(app.pending_relocate_project, None);
+    assert_eq!(app.session_cache.pending_count_for(&missing), 0);
+    assert_eq!(app.project_root.as_deref(), Some(relocated_canon.as_path()));
+    assert_eq!(app.projects[1].root, relocated_canon);
+    assert_eq!(app.settings.recent_projects.len(), 3);
+    assert!(app.status.contains("迁移 1 个暂存会话"));
+
+    let listed = runtime::list_sessions(&relocated_canon).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "unsaved pending body needle");
+}
+
+#[test]
+fn cancelling_relocate_leaves_projects_unchanged() {
+    let project = Project::new();
+    let missing = project.0.join("missing");
+    let mut app = app(&project);
+    app.settings.recent_projects = vec![missing.to_string_lossy().into_owned()];
+    app.load_project_list();
+    app.begin_relocate_project(&missing);
+    app.cancel_relocate_project();
+    assert_eq!(app.pending_relocate_project, None);
+    assert!(!app.open_project_open);
+    assert!(app.open_project_error.is_none());
+    assert_eq!(app.projects.len(), 1);
+    assert_eq!(app.projects[0].root, missing);
+}
+
+#[test]
+fn fork_pending_sessions_to_current_exports_into_active_project() {
+    let project = Project::new();
+    let missing = project.0.join("missing");
+    let mut app = app(&project);
+    app.remember_workspace(&project.0);
+    let mut pending = runtime::Session::new();
+    pending
+        .messages
+        .push(runtime::ConversationMessage::user_text(
+            "recovered from cache",
+        ));
+    app.session_cache.remember_failure(
+        &missing,
+        "lost-id",
+        runtime::SessionTree::from_linear_session(&pending),
+    );
+    app.fork_pending_sessions_to_current(&missing);
+    assert_eq!(app.session_cache.pending_count_for(&missing), 0);
+    assert!(app
+        .sessions
+        .iter()
+        .any(|summary| summary.title == "recovered from cache"));
+    assert!(app.status.contains("移入当前项目"));
+}
+
+#[test]
+fn body_search_cache_finds_persisted_and_pending_messages() {
+    let project = Project::new();
+    let mut app = app(&project);
+    let mut session = runtime::Session::new();
+    session
+        .messages
+        .push(runtime::ConversationMessage::user_text("普通对话标题"));
+    session
+        .messages
+        .push(runtime::ConversationMessage::assistant(vec![
+            runtime::ContentBlock::Text {
+                text: "答案中包含 UniqueBodyToken".into(),
+            },
+        ]));
+    let mut tree = runtime::SessionTree::from_linear_session(&session);
+    runtime::save_session_state(&project.0, "body-1", &mut tree).unwrap();
+    app.remember_workspace(&project.0);
+
+    let mut pending = runtime::Session::new();
+    pending
+        .messages
+        .push(runtime::ConversationMessage::user_text("PendingOnlyMarker"));
+    app.session_cache.remember_failure(
+        &project.0,
+        "pending-hit",
+        runtime::SessionTree::from_linear_session(&pending),
+    );
+
+    app.refresh_session_body_matches("uniquebodytoken");
+    assert!(app
+        .session_body_snippet(&project.0, "body-1")
+        .is_some_and(|snippet| snippet.contains("UniqueBodyToken")));
+
+    app.refresh_session_body_matches("pendingonlymarker");
+    assert!(app
+        .session_body_snippet(&project.0, "pending-hit")
+        .is_some_and(|snippet| snippet.contains("PendingOnlyMarker")));
+
+    app.refresh_session_body_matches("");
+    assert!(app.session_body_snippet(&project.0, "body-1").is_none());
+}

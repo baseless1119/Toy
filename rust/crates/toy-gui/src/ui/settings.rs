@@ -2433,7 +2433,10 @@ fn about_section(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                     .color(t.text_dim),
                 );
             } else if crate::ui::ghost_button(ui, "检查更新", true, t).clicked() {
-                crate::updater::start_check(ui.ctx().clone());
+                crate::updater::start_check(
+                    ui.ctx().clone(),
+                    crate::updater::UpdaterNetConfig::from_settings(&app.settings),
+                );
             }
         });
         ui.add_space(6.0);
@@ -2628,7 +2631,10 @@ fn render_updater_status(
                             && crate::ui::filled_button(ui, "立即更新", Vec2::new(82.0, 28.0), t)
                                 .clicked()
                         {
-                            crate::updater::start_apply(ui.ctx().clone());
+                            crate::updater::start_apply(
+                                ui.ctx().clone(),
+                                crate::updater::UpdaterNetConfig::from_settings(&app.settings),
+                            );
                         }
                         if crate::ui::ghost_button(ui, "打开发布页", true, t).clicked() {
                             ui.ctx()

@@ -199,6 +199,123 @@ impl ToyApp {
         self.jump_to_latest = true;
     }
 
+    pub(crate) fn begin_relocate_project(&mut self, old_root: &Path) {
+        self.pending_relocate_project = Some(old_root.to_path_buf());
+        self.open_project_open = true;
+        self.open_project_error = None;
+        self.project_input = display_path(old_root);
+    }
+
+    pub(crate) fn cancel_relocate_project(&mut self) {
+        self.pending_relocate_project = None;
+        self.open_project_error = None;
+        self.open_project_open = false;
+    }
+
+    pub(crate) fn relocate_project(&mut self, old_root: &Path, new_root: &Path) -> bool {
+        let absolute = match new_root.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                let message = format!("无效路径: {error}");
+                self.open_project_error = Some(message.clone());
+                self.set_error(message);
+                return false;
+            }
+        };
+        if !absolute.is_dir() {
+            let message = format!("不是项目目录: {}", display_path(&absolute));
+            self.open_project_error = Some(message.clone());
+            self.set_error(message);
+            return false;
+        }
+        if absolute == old_root {
+            self.pending_relocate_project = None;
+            return self.open_project(&absolute);
+        }
+        let migrated = match self
+            .session_cache
+            .fork_pending_to_project(old_root, &absolute)
+        {
+            Ok(count) => count,
+            Err(error) => {
+                let message = format!("迁移暂存会话失败: {error}");
+                self.open_project_error = Some(message.clone());
+                self.set_error(message);
+                return false;
+            }
+        };
+        let old_key = old_root.to_string_lossy().into_owned();
+        let was_collapsed = self
+            .settings
+            .collapsed_projects
+            .iter()
+            .any(|item| item == &old_key);
+        let old_pos = self
+            .settings
+            .recent_projects
+            .iter()
+            .position(|path| Path::new(path) == old_root);
+        self.detach_project(old_root);
+        self.pending_relocate_project = None;
+        let new_key = absolute.to_string_lossy().into_owned();
+        if was_collapsed
+            && !self
+                .settings
+                .collapsed_projects
+                .iter()
+                .any(|item| item == &new_key)
+        {
+            self.settings.collapsed_projects.push(new_key.clone());
+        }
+        if let Some(index) = old_pos {
+            if !self
+                .settings
+                .recent_projects
+                .iter()
+                .any(|item| Path::new(item) == absolute)
+            {
+                let insert_at = index.min(self.settings.recent_projects.len());
+                self.settings.recent_projects.insert(insert_at, new_key);
+            }
+            if !self.projects.iter().any(|project| project.root == absolute) {
+                let insert_at = index.min(self.projects.len());
+                self.projects
+                    .insert(insert_at, ProjectWorkspace::new(absolute.clone()));
+            }
+        }
+        if !self.open_project(&absolute) {
+            return false;
+        }
+        self.session_search_cache.invalidate();
+        self.status = if migrated > 0 {
+            format!("已重新定位项目，并迁移 {migrated} 个暂存会话")
+        } else {
+            "已重新定位项目目录".into()
+        };
+        true
+    }
+
+    pub(crate) fn fork_pending_sessions_to_current(&mut self, missing_root: &Path) {
+        let Some(current) = self.project_root.clone() else {
+            return;
+        };
+        if current == missing_root || !current.is_dir() {
+            return;
+        }
+        match self
+            .session_cache
+            .fork_pending_to_project(missing_root, &current)
+        {
+            Ok(0) => {}
+            Ok(count) => {
+                self.reload_sessions();
+                self.session_search_cache.invalidate();
+                self.status = format!("已将 {count} 个暂存会话移入当前项目");
+            }
+            Err(error) => self.set_error(format!("移入暂存会话失败: {error}")),
+        }
+    }
+
     pub(crate) fn start_project_picker(&mut self, ctx: &egui::Context) {
         if self.project_picker.is_some() {
             return;
@@ -230,7 +347,12 @@ impl ToyApp {
                 self.project_picker = None;
                 if let Some(path) = path.filter(|_| self.open_project_open) {
                     self.project_input = display_path(&path);
-                    if self.open_project(&path) {
+                    let ok = if let Some(old_root) = self.pending_relocate_project.clone() {
+                        self.relocate_project(&old_root, &path)
+                    } else {
+                        self.open_project(&path)
+                    };
+                    if ok {
                         self.open_project_open = false;
                     }
                 }

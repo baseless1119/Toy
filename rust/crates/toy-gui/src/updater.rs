@@ -60,6 +60,21 @@ pub struct UpdateSnapshot {
     pub updated_binary: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UpdaterNetConfig {
+    pub no_proxy: bool,
+    pub ca_cert_path: String,
+}
+
+impl UpdaterNetConfig {
+    pub fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self {
+            no_proxy: settings.no_proxy,
+            ca_cert_path: settings.ca_cert_path.clone(),
+        }
+    }
+}
+
 struct UpdaterState {
     snapshot: Mutex<UpdateSnapshot>,
     cancel: Arc<AtomicBool>,
@@ -103,8 +118,36 @@ pub fn cleanup_old_binary() {
     }
 }
 
+/// Trigger a single silent background update check shortly after startup.
+/// Network errors are ignored so offline sessions are never interrupted.
+pub fn start_silent_check_if_needed(ctx: eframe::egui::Context, net: UpdaterNetConfig) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if cfg!(test) {
+        return;
+    }
+    if STARTED.swap(true, AtomicOrdering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        if let Ok(info) = check_latest(&net) {
+            if info.available {
+                let mut guard = state()
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.info.is_none() && !guard.checking && !guard.progress.busy {
+                    guard.info = Some(info);
+                }
+                drop(guard);
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
 /// Start an asynchronous GitHub release check in a background thread.
-pub fn start_check(ctx: eframe::egui::Context) {
+pub fn start_check(ctx: eframe::egui::Context, net: UpdaterNetConfig) {
     {
         let mut guard = state()
             .snapshot
@@ -117,7 +160,7 @@ pub fn start_check(ctx: eframe::egui::Context) {
         guard.error = None;
     }
     std::thread::spawn(move || {
-        let result = check_latest();
+        let result = check_latest(&net);
         {
             let mut guard = state()
                 .snapshot
@@ -139,7 +182,7 @@ pub fn start_check(ctx: eframe::egui::Context) {
 }
 
 /// Start downloading the verified standalone binary and swapping it in place.
-pub fn start_apply(ctx: eframe::egui::Context) {
+pub fn start_apply(ctx: eframe::egui::Context, net: UpdaterNetConfig) {
     let info = {
         let mut guard = state()
             .snapshot
@@ -174,7 +217,7 @@ pub fn start_apply(ctx: eframe::egui::Context) {
 
     std::thread::spawn(move || {
         let cancel = Arc::clone(&state().cancel);
-        let result = download_and_swap(&info, &cancel, |message, downloaded, total| {
+        let result = download_and_swap(&info, &net, &cancel, |message, downloaded, total| {
             let mut guard = state()
                 .snapshot
                 .lock()
@@ -273,23 +316,41 @@ fn parse_version(text: &str) -> Option<ParsedVersion> {
     })
 }
 
-fn build_client(direct: bool, timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+fn build_client(
+    direct: bool,
+    net: &UpdaterNetConfig,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent(USER_AGENT);
-    if direct {
+    if direct || net.no_proxy {
         builder = builder.no_proxy();
+    }
+    let ca_path = net.ca_cert_path.trim();
+    if !ca_path.is_empty() {
+        let pem = fs::read(ca_path)
+            .map_err(|error| format!("无法读取自定义 CA 证书（{ca_path}）：{error}"))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .map_err(|error| format!("自定义 CA 证书格式无效（{ca_path}）：{error}"))?;
+        builder = builder.add_root_certificate(cert);
     }
     builder.build().map_err(|error| error.to_string())
 }
 
-fn fetch_official_github_json(url: &str) -> Result<serde_json::Value, String> {
+fn fetch_official_github_json(
+    url: &str,
+    net: &UpdaterNetConfig,
+) -> Result<serde_json::Value, String> {
+    let attempts: &[bool] = if net.no_proxy {
+        &[true]
+    } else {
+        &[false, true]
+    };
     let mut last_error = String::new();
-    for direct in [false, true] {
-        let Ok(client) = build_client(direct, 20) else {
-            continue;
-        };
+    for &direct in attempts {
+        let client = build_client(direct, net, 20)?;
         let response = client
             .get(url)
             .header("Accept", "application/vnd.github+json")
@@ -317,16 +378,16 @@ fn fetch_official_github_json(url: &str) -> Result<serde_json::Value, String> {
 
 /// Only GitHub's official HTTPS API may supply release metadata and expected
 /// digests. Download mirrors never supply both a binary and its hash.
-fn check_latest() -> Result<UpdateInfo, String> {
+fn check_latest(net: &UpdaterNetConfig) -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION");
     let latest_url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let release = match fetch_official_github_json(&latest_url) {
+    let release = match fetch_official_github_json(&latest_url, net) {
         Ok(value) => value,
         Err(latest_err) => {
             // Fall back to the most recent release (including pre-releases such as -rc.N)
             // when the repository has no stable release yet.
             let list_url = format!("https://api.github.com/repos/{REPO}/releases?per_page=1");
-            match fetch_official_github_json(&list_url) {
+            match fetch_official_github_json(&list_url, net) {
                 Ok(serde_json::Value::Array(mut items)) if !items.is_empty() => items.remove(0),
                 Ok(_) => return Err("仓库暂未发布任何 Release 版本".to_string()),
                 Err(_) => return Err(format!("无法从 GitHub 官方 API 检查更新：{latest_err}")),
@@ -462,6 +523,7 @@ fn staging_path(current_exe: &Path) -> PathBuf {
 
 fn download_and_swap(
     info: &UpdateInfo,
+    net: &UpdaterNetConfig,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(&str, u64, u64),
 ) -> Result<PathBuf, String> {
@@ -482,7 +544,9 @@ fn download_and_swap(
             format!("镜像 {host}"),
         ));
     }
-    routes.push((asset.url.clone(), false, "GitHub（系统代理）".to_string()));
+    if !net.no_proxy {
+        routes.push((asset.url.clone(), false, "GitHub（系统代理）".to_string()));
+    }
     routes.push((asset.url.clone(), true, "GitHub 直连".to_string()));
 
     let mut last_error = String::new();
@@ -498,6 +562,7 @@ fn download_and_swap(
             &staged,
             &url,
             direct,
+            net,
             asset.size,
             &asset.sha256,
             cancel,
@@ -525,16 +590,18 @@ fn download_and_swap(
     Ok(current_exe)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_verified_binary(
     target: &Path,
     url: &str,
     direct: bool,
+    net: &UpdaterNetConfig,
     expected_size: u64,
     expected_sha256: &str,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    let client = build_client(direct, 600)?;
+    let client = build_client(direct, net, 600)?;
     let mut response = client
         .get(url)
         .send()
@@ -743,6 +810,7 @@ mod tests {
                 &target,
                 &url,
                 true,
+                &UpdaterNetConfig::default(),
                 good_bytes.len() as u64,
                 &good_sha,
                 &cancel,
@@ -753,6 +821,16 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_ca_cert_path_returns_clear_error() {
+        let net = UpdaterNetConfig {
+            no_proxy: true,
+            ca_cert_path: "/nonexistent/toy-test-ca-missing.pem".to_string(),
+        };
+        let err = build_client(true, &net, 10).expect_err("missing CA should fail");
+        assert!(err.contains("无法读取自定义 CA 证书"), "{err}");
     }
 
     #[test]

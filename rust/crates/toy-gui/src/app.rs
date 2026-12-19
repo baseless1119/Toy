@@ -42,6 +42,7 @@ pub struct ToyApp {
     pub(crate) project_picker: Option<Receiver<Option<PathBuf>>>,
     pub(crate) projects: Vec<crate::projects::ProjectWorkspace>,
     pub(crate) pending_remove_project: Option<PathBuf>,
+    pub(crate) pending_relocate_project: Option<PathBuf>,
     blank_sessions: std::collections::HashSet<SessionKey>,
     input_drafts: HashMap<SessionKey, String>,
 
@@ -49,7 +50,8 @@ pub struct ToyApp {
     pub(crate) current_id: Option<String>,
     pub(crate) session: Option<Session>,
     session_tree: Option<SessionTree>,
-    session_cache: crate::session_state::SessionCache,
+    pub(crate) session_cache: crate::session_state::SessionCache,
+    pub(super) session_search_cache: crate::session_state::SessionSearchCache,
     exit_pending: bool,
     exit_started: Option<std::time::Instant>,
     pub(crate) display_messages: Vec<DisplayMessage>,
@@ -351,6 +353,7 @@ impl ToyApp {
             project_picker: None,
             projects: Vec::new(),
             pending_remove_project: None,
+            pending_relocate_project: None,
             blank_sessions: std::collections::HashSet::default(),
             input_drafts: HashMap::new(),
             sessions: Vec::new(),
@@ -358,6 +361,7 @@ impl ToyApp {
             session: None,
             session_tree: None,
             session_cache: crate::session_state::SessionCache::default(),
+            session_search_cache: crate::session_state::SessionSearchCache::default(),
             exit_pending: false,
             exit_started: None,
             display_messages: Vec::new(),
@@ -461,11 +465,45 @@ impl ToyApp {
     }
 
     pub(crate) fn open_project_dialog(&mut self) {
+        self.pending_relocate_project = None;
         self.open_project_open = true;
         self.open_project_error = None;
         if let Some(root) = &self.project_root {
             self.project_input = crate::projects::display_path(root);
         }
+    }
+
+    pub(crate) fn refresh_session_body_matches(&mut self, query: &str) {
+        let signature = self.session_search_signature();
+        self.session_search_cache
+            .refresh(query, signature, &self.projects, &self.session_cache);
+    }
+
+    pub(crate) fn session_body_snippet(
+        &self,
+        root: &std::path::Path,
+        session_id: &str,
+    ) -> Option<&str> {
+        self.session_search_cache.snippet(root, session_id)
+    }
+
+    fn session_search_signature(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.projects.len().hash(&mut hasher);
+        for project in &self.projects {
+            project.root.hash(&mut hasher);
+            project.sessions.len().hash(&mut hasher);
+            for summary in &project.sessions {
+                summary.id.hash(&mut hasher);
+                summary.updated_at.hash(&mut hasher);
+                summary.message_count.hash(&mut hasher);
+            }
+            self.session_cache
+                .pending_count_for(&project.root)
+                .hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     pub(crate) fn leave_settings(&mut self, ctx: &egui::Context) {

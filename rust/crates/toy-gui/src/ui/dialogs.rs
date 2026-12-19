@@ -206,15 +206,54 @@ fn remove_project_modal(app: &mut ToyApp, ctx: &egui::Context) {
     }
 }
 
+fn open_project_dialog_copy(
+    relocating: Option<&std::path::Path>,
+) -> (&'static str, String, &'static str) {
+    if let Some(old) = relocating {
+        (
+            "重新定位项目",
+            format!(
+                "原目录不可用：{}。选择迁移后的文件夹后，将更新列表项并迁移未保存的暂存会话。",
+                crate::projects::display_path(old)
+            ),
+            "定位",
+        )
+    } else {
+        (
+            "打开项目",
+            "选择项目文件夹，或输入绝对路径。Toy 会在此目录中读写文件。".to_owned(),
+            "打开",
+        )
+    }
+}
+
+fn submit_open_project_dialog(app: &mut ToyApp, relocating: Option<&std::path::Path>) {
+    let path = app.project_input.trim().to_string();
+    if path.is_empty() {
+        app.open_project_error = Some("请选择文件夹或填写项目路径".into());
+        return;
+    }
+    let ok = if let Some(old_root) = relocating {
+        app.relocate_project(old_root, std::path::Path::new(&path))
+    } else {
+        app.open_project(std::path::Path::new(&path))
+    };
+    if ok {
+        app.open_project_open = false;
+    }
+}
+
 fn open_project_window(app: &mut ToyApp, ctx: &egui::Context) {
     if !app.open_project_open {
         return;
     }
     let t = theme::tokens(app.settings.theme);
+    let relocating = app.pending_relocate_project.clone();
+    let (title, description, confirm_label) = open_project_dialog_copy(relocating.as_deref());
     let mut open = app.open_project_open;
     let mut confirm = false;
     let mut cancel = false;
-    egui::Window::new("打开项目")
+    egui::Window::new(title)
         .id(egui::Id::new("open_project_dialog"))
         .open(&mut open)
         .collapsible(false)
@@ -223,7 +262,7 @@ fn open_project_window(app: &mut ToyApp, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(
-                RichText::new("选择项目文件夹，或输入绝对路径。Toy 会在此目录中读写文件。")
+                RichText::new(description)
                     .size(theme::TEXT_SMALL)
                     .color(t.text_dim),
             );
@@ -260,13 +299,15 @@ fn open_project_window(app: &mut ToyApp, ctx: &egui::Context) {
             if let Some(error) = &app.open_project_error {
                 ui.label(RichText::new(error).size(theme::TEXT_SMALL).color(t.danger));
             }
-
-            confirm |= recent_projects(app, ui, &t);
-
+            if relocating.is_none() {
+                confirm |= recent_projects(app, ui, &t);
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if crate::ui::filled_button(ui, "打开", Vec2::new(72.0, 30.0), &t).clicked() {
+                    if crate::ui::filled_button(ui, confirm_label, Vec2::new(72.0, 30.0), &t)
+                        .clicked()
+                    {
                         confirm = true;
                     }
                     if crate::ui::ghost_button(ui, "取消", true, &t).clicked() {
@@ -276,16 +317,14 @@ fn open_project_window(app: &mut ToyApp, ctx: &egui::Context) {
             });
         });
     app.open_project_open = open && !cancel;
+    if !app.open_project_open {
+        app.pending_relocate_project = None;
+    }
     if confirm {
-        let path = app.project_input.trim().to_string();
-        if path.is_empty() {
-            app.open_project_error = Some("请选择文件夹或填写项目路径".into());
-        } else if app.open_project(std::path::Path::new(&path)) {
-            app.open_project_open = false;
-        }
+        submit_open_project_dialog(app, relocating.as_deref());
     }
     if cancel {
-        app.open_project_open = false;
+        app.cancel_relocate_project();
     }
 }
 
