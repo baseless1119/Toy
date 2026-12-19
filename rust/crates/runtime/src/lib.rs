@@ -36,8 +36,8 @@ pub use checkpoint::{
 };
 pub use compact::{
     compact_session, estimate_session_tokens, estimate_text_tokens, format_compact_summary,
-    get_compact_continuation_message, should_compact, CompactionConfig, CompactionRecord,
-    CompactionResult, TokenBudget,
+    get_compact_continuation_message, should_compact, truncate_oversized_tool_results_with_bytes,
+    CompactionConfig, CompactionRecord, CompactionResult, TokenBudget,
 };
 pub use config::{
     home_dir, ConfigEntry, ConfigError, ConfigLoader, ConfigSource, McpClaudeAiProxyServerConfig,

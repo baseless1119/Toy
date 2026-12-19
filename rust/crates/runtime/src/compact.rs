@@ -386,6 +386,40 @@ pub fn truncate_oversized_tool_results(session: &mut Session, max_output_chars: 
     truncated
 }
 
+/// Truncates tool outputs exceeding either `max_output_chars` or `max_output_bytes`,
+/// preserving both the head (command/error header) and tail (stack trace/summary)
+/// safely along UTF-8 character boundaries.
+pub fn truncate_oversized_tool_results_with_bytes(
+    session: &mut Session,
+    max_output_chars: usize,
+    max_output_bytes: usize,
+) -> usize {
+    let mut truncated = 0usize;
+    let head = (max_output_chars / 3).max(200);
+    for block in session
+        .messages
+        .iter_mut()
+        .flat_map(|message| message.blocks.iter_mut())
+    {
+        let ContentBlock::ToolResult { output, .. } = block else {
+            continue;
+        };
+        let mut changed = false;
+        if output.chars().count() > max_output_chars {
+            *output = truncate_tail(output, max_output_chars, head);
+            changed = true;
+        }
+        if output.len() > max_output_bytes {
+            *output = truncate_head_tail_bytes(output, max_output_bytes);
+            changed = true;
+        }
+        if changed {
+            truncated += 1;
+        }
+    }
+    truncated
+}
+
 /// 把待压缩消息渲染成有界转录：单条头尾截断，总量超限时保留首尾。
 fn render_transcript_bounded(
     messages: &[ConversationMessage],
@@ -537,7 +571,35 @@ pub(crate) fn truncate_tail(content: &str, max_chars: usize, head: usize) -> Str
     };
     let prefix = &content[..prefix_end];
     let suffix = &content[suffix_start..];
-    format!("{prefix}\n…[truncated {total} chars]…\n{suffix}")
+    let omitted = total.saturating_sub(head.saturating_add(tail));
+    format!("{prefix}\n…[truncated {omitted} chars omitted of {total}]…\n{suffix}")
+}
+
+/// Preserves ~1/3 head and ~2/3 tail within `max_bytes`, never splitting a UTF-8 codepoint.
+pub(crate) fn truncate_head_tail_bytes(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content.to_string();
+    }
+    let head_budget = max_bytes / 3;
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+    let mut prefix_end = head_budget.min(content.len());
+    while prefix_end > 0 && !content.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let mut suffix_start = content.len().saturating_sub(tail_budget);
+    while suffix_start < content.len() && !content.is_char_boundary(suffix_start) {
+        suffix_start += 1;
+    }
+    if suffix_start < prefix_end {
+        suffix_start = prefix_end;
+    }
+    let omitted_bytes = suffix_start.saturating_sub(prefix_end);
+    let omitted_chars = content[prefix_end..suffix_start].chars().count();
+    let prefix = &content[..prefix_end];
+    let suffix = &content[suffix_start..];
+    format!(
+        "{prefix}\n…[truncated {omitted_bytes} bytes / {omitted_chars} chars omitted]…\n{suffix}"
+    )
 }
 
 /// 选出需要保留的最近消息起点：同时受消息条数和 token 预算限制，
@@ -1411,6 +1473,32 @@ mod tests {
         assert!(truncated.starts_with("HEAD"));
         assert!(truncated.ends_with("TAIL"));
         assert!(truncated.contains("truncated"));
+        assert!(truncated.contains("908 chars omitted of 1008"));
         assert_eq!(truncate_tail("short", 100, 20), "short");
+    }
+
+    #[test]
+    fn truncate_head_tail_bytes_is_utf8_safe_and_caps_tool_results() {
+        let content = format!("头部命令{}结尾报错", "中".repeat(200));
+        let truncated = super::truncate_head_tail_bytes(&content, 60);
+        assert!(truncated.starts_with("头部命令"));
+        assert!(truncated.ends_with("结尾报错"));
+        assert!(truncated.contains("bytes /"));
+        assert!(truncated.contains("chars omitted"));
+
+        let mut session = Session {
+            version: 1,
+            meta: SessionMeta::default(),
+            messages: vec![ConversationMessage::tool_result("1", "bash", content, true)],
+            archived: Vec::new(),
+        };
+        // Char count (~208) fits under max_output_chars=500, but byte length (>600) triggers byte cap.
+        let count = super::truncate_oversized_tool_results_with_bytes(&mut session, 500, 120);
+        assert_eq!(count, 1);
+        let ContentBlock::ToolResult { output, .. } = &session.messages[0].blocks[0] else {
+            panic!("expected tool result");
+        };
+        assert!(output.starts_with("头部命令"));
+        assert!(output.ends_with("结尾报错"));
     }
 }
