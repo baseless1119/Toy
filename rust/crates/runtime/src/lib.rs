@@ -118,7 +118,7 @@ pub use session_tree::{
     SessionBranchMetadata, SessionContextMessage, SessionEntry, SessionEntryKind, SessionTree,
 };
 pub use usage::{
-    format_usd, pricing_for_model, ExternalUsageRecord, ModelPricing, TokenUsage,
+    format_usd, pricing_for_model, ExternalUsageRecord, ModelPricing, TokenUsage, UsageBreakdown,
     UsageCostEstimate, UsageTracker,
 };
 

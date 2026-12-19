@@ -108,6 +108,20 @@ impl TokenUsage {
         }
     }
 
+    /// Prompt cache hit ratio in `0.0..=1.0`, comparing cache-read tokens against
+    /// all input tokens (`input + cache_write + cache_read`).
+    #[must_use]
+    pub fn cache_hit_ratio(self) -> f64 {
+        let total_input = f64::from(self.input_tokens)
+            + f64::from(self.cache_creation_input_tokens)
+            + f64::from(self.cache_read_input_tokens);
+        if total_input == 0.0 {
+            0.0
+        } else {
+            f64::from(self.cache_read_input_tokens) / total_input
+        }
+    }
+
     #[must_use]
     pub fn estimate_cost_usd(self) -> UsageCostEstimate {
         self.estimate_cost_usd_with_pricing(ModelPricing::default_sonnet_tier())
@@ -269,6 +283,80 @@ impl UsageTracker {
     pub fn turns(&self) -> u32 {
         self.turns
     }
+
+    #[must_use]
+    pub fn cache_hit_ratio(&self) -> f64 {
+        self.total_usage().cache_hit_ratio()
+    }
+
+    /// Snapshot breakdown combining conversation turns and external usage records,
+    /// inspired by Codex CLI `/status` and Claude Code `/cost`.
+    #[must_use]
+    pub fn breakdown(&self, model: Option<&str>) -> UsageBreakdown {
+        let total_usage = self.total_usage();
+        let pricing = model.and_then(pricing_for_model);
+        let cost = pricing.map_or_else(
+            || total_usage.estimate_cost_usd(),
+            |tier| total_usage.estimate_cost_usd_with_pricing(tier),
+        );
+        UsageBreakdown {
+            turns: self.turns,
+            message_usage: self.cumulative,
+            external_usage: self.external_cumulative,
+            external_record_count: self.external_records.len(),
+            total_usage,
+            cache_hit_ratio: total_usage.cache_hit_ratio(),
+            estimated_cost_usd: cost.total_cost_usd(),
+            uses_fallback_pricing: model.is_some() && pricing.is_none(),
+        }
+    }
+
+    #[must_use]
+    pub fn formatted_status_lines(&self, model: Option<&str>) -> Vec<String> {
+        let breakdown = self.breakdown(model);
+        let cache_percent = breakdown.cache_hit_ratio * 100.0;
+        let pricing_note = if breakdown.uses_fallback_pricing {
+            " (pricing=estimated-default)"
+        } else {
+            ""
+        };
+        let mut lines = vec![
+            format!(
+                "Turns: {} | Total tokens: {} | Cache hit: {cache_percent:.1}% | Est. cost: {}{pricing_note}",
+                breakdown.turns,
+                breakdown.total_usage.total_tokens(),
+                format_usd(breakdown.estimated_cost_usd),
+            ),
+            format!(
+                "  Input: {} | Cache write: {} | Cache read: {} | Output: {}",
+                breakdown.total_usage.input_tokens,
+                breakdown.total_usage.cache_creation_input_tokens,
+                breakdown.total_usage.cache_read_input_tokens,
+                breakdown.total_usage.output_tokens,
+            ),
+        ];
+        if breakdown.external_record_count > 0 {
+            lines.push(format!(
+                "  External ledger: {} record(s), {} tokens",
+                breakdown.external_record_count,
+                breakdown.external_usage.total_tokens(),
+            ));
+        }
+        lines
+    }
+}
+
+/// Consolidated usage breakdown across main conversation turns and auxiliary records.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UsageBreakdown {
+    pub turns: u32,
+    pub message_usage: TokenUsage,
+    pub external_usage: TokenUsage,
+    pub external_record_count: usize,
+    pub total_usage: TokenUsage,
+    pub cache_hit_ratio: f64,
+    pub estimated_cost_usd: f64,
+    pub uses_fallback_pricing: bool,
 }
 
 #[cfg(test)]
@@ -398,5 +486,39 @@ mod tests {
         assert_eq!(tracker.total_usage().total_tokens(), 225);
         assert_eq!(tracker.external_records().len(), 1);
         assert_eq!(tracker.external_records()[0].source, "subagent:explore");
+    }
+
+    #[test]
+    fn computes_cache_hit_ratio_and_status_breakdown() {
+        assert!((TokenUsage::default().cache_hit_ratio() - 0.0).abs() < f64::EPSILON);
+
+        let mut tracker = UsageTracker::new();
+        tracker.record(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_input_tokens: 100,
+            cache_read_input_tokens: 600,
+        });
+        tracker.record_external(
+            "compact",
+            Some("claude-haiku-4-5".into()),
+            TokenUsage {
+                input_tokens: 200,
+                output_tokens: 40,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+            },
+        );
+        // cache_read = 600, total_input = 100 + 100 + 600 + 200 = 1000 -> 60.0%
+        assert!((tracker.cache_hit_ratio() - 0.6).abs() < 1e-9);
+        let breakdown = tracker.breakdown(Some("claude-haiku-4-5"));
+        assert_eq!(breakdown.turns, 1);
+        assert_eq!(breakdown.external_record_count, 1);
+        assert!(!breakdown.uses_fallback_pricing);
+        let lines = tracker.formatted_status_lines(Some("unknown-model"));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("Cache hit: 60.0%"));
+        assert!(lines[0].contains("pricing=estimated-default"));
+        assert!(lines[2].contains("External ledger: 1 record(s), 240 tokens"));
     }
 }
