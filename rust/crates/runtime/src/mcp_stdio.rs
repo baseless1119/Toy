@@ -292,11 +292,50 @@ struct ToolRoute {
     raw_name: String,
 }
 
+/// Default stateful MCP protocol revision negotiated during `initialize`.
+pub const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Stateless MCP protocol revision introduced in the 2026-07-28 spec (Pi 1.8).
+pub const MCP_STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Non-blocking lifecycle state of a managed MCP server namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerState {
+    Pending,
+    Connecting,
+    Ready,
+    Failed(String),
+}
+
+impl McpServerState {
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending | Self::Connecting)
+    }
+}
+
+/// Detects initialize rejections indicating a stateless `2026-07-28` MCP endpoint
+/// or unsupported protocol negotiation so callers can track/degrade gracefully.
+#[must_use]
+pub fn is_stateless_initialize_rejection(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("stateless")
+        || lower.contains("2026-07-28")
+        || lower.contains("initialize not supported")
+        || lower.contains("unsupported protocol version")
+        || (lower.contains("initialize") && lower.contains("method not found"))
+}
+
 #[derive(Debug)]
 struct ManagedMcpServer {
     bootstrap: McpClientBootstrap,
     process: Option<McpStdioProcess>,
     initialized: bool,
+    state: McpServerState,
 }
 
 impl ManagedMcpServer {
@@ -305,6 +344,7 @@ impl ManagedMcpServer {
             bootstrap,
             process: None,
             initialized: false,
+            state: McpServerState::Pending,
         }
     }
 }
@@ -366,6 +406,23 @@ impl McpServerManager {
         &self.unsupported_servers
     }
 
+    #[must_use]
+    pub fn server_states(&self) -> BTreeMap<String, McpServerState> {
+        self.servers
+            .iter()
+            .map(|(name, server)| (name.clone(), server.state.clone()))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn pending_server_names(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .filter(|(_, server)| server.state.is_pending())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     pub async fn discover_tools(&mut self) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
         let server_names = self.servers.keys().cloned().collect::<Vec<_>>();
         if server_names.is_empty() {
@@ -378,7 +435,8 @@ impl McpServerManager {
         let taken = std::mem::take(&mut self.servers);
 
         let mut join_set = tokio::task::JoinSet::new();
-        for (server_name, server) in taken {
+        for (server_name, mut server) in taken {
+            server.state = McpServerState::Connecting;
             let shared_id = std::sync::Arc::clone(&shared_id);
             let working_directory = working_directory.clone();
             join_set.spawn(async move {
@@ -391,7 +449,11 @@ impl McpServerManager {
             BTreeMap::new();
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok((server_name, server, result)) => {
+                Ok((server_name, mut server, result)) => {
+                    server.state = match &result {
+                        Ok(_) => McpServerState::Ready,
+                        Err(error) => McpServerState::Failed(error.to_string()),
+                    };
                     self.servers.insert(server_name.clone(), server);
                     outcomes.insert(server_name, result);
                 }
@@ -1004,12 +1066,66 @@ fn encode_frame(payload: &[u8]) -> Vec<u8> {
 
 fn default_initialize_params() -> McpInitializeParams {
     McpInitializeParams {
-        protocol_version: "2025-03-26".to_string(),
+        protocol_version: MCP_DEFAULT_PROTOCOL_VERSION.to_string(),
         capabilities: JsonValue::Object(serde_json::Map::new()),
         client_info: McpInitializeClientInfo {
             name: "runtime".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use std::collections::BTreeMap;
+
+    use super::{
+        is_stateless_initialize_rejection, McpServerManager, McpServerState,
+        MCP_DEFAULT_PROTOCOL_VERSION, MCP_STATELESS_PROTOCOL_VERSION,
+    };
+    use crate::config::{
+        ConfigSource, McpServerConfig, McpStdioServerConfig, ScopedMcpServerConfig,
+    };
+
+    #[test]
+    fn tracks_pending_states_and_detects_stateless_initialize_rejections() {
+        assert_eq!(MCP_DEFAULT_PROTOCOL_VERSION, "2025-03-26");
+        assert_eq!(MCP_STATELESS_PROTOCOL_VERSION, "2026-07-28");
+        assert!(McpServerState::Pending.is_pending());
+        assert!(McpServerState::Connecting.is_pending());
+        assert!(!McpServerState::Ready.is_pending());
+        assert!(McpServerState::Ready.is_ready());
+        assert!(!McpServerState::Failed("err".into()).is_ready());
+
+        assert!(is_stateless_initialize_rejection(
+            "server is stateless; initialize not supported"
+        ));
+        assert!(is_stateless_initialize_rejection(
+            "unsupported protocol version 2026-07-28"
+        ));
+        assert!(is_stateless_initialize_rejection(
+            "JSON-RPC error for initialize: method not found"
+        ));
+        assert!(!is_stateless_initialize_rejection("permission denied"));
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "alpha".to_string(),
+            ScopedMcpServerConfig {
+                scope: ConfigSource::Project,
+                config: McpServerConfig::Stdio(McpStdioServerConfig {
+                    command: "demo".to_string(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                }),
+            },
+        );
+        let manager = McpServerManager::from_servers(&servers);
+        assert_eq!(manager.pending_server_names(), vec!["alpha".to_string()]);
+        assert_eq!(
+            manager.server_states().get("alpha"),
+            Some(&McpServerState::Pending)
+        );
     }
 }
 
