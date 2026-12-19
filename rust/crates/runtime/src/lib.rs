@@ -31,8 +31,8 @@ mod usage;
 pub use bash::{execute_bash, execute_bash_with_context, BashCommandInput, BashCommandOutput};
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
 pub use checkpoint::{
-    list_checkpoints, undo_latest_checkpoint, FileSnapshot, RestoreReport, TurnCheckpoint,
-    TurnCheckpointRecorder,
+    checkpoint_summary, list_checkpoints, undo_checkpoint_by_id, undo_latest_checkpoint,
+    CheckpointSummary, FileSnapshot, RestoreReport, TurnCheckpoint, TurnCheckpointRecorder,
 };
 pub use compact::{
     compact_session, estimate_session_tokens, estimate_text_tokens, format_compact_summary,

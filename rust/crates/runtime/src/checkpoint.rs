@@ -144,6 +144,49 @@ pub fn list_checkpoints(project_root: &Path, session_id: &str) -> io::Result<Vec
     Ok(load_store(project_root, session_id)?.checkpoints)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointSummary {
+    pub id: String,
+    pub created_at: i64,
+    pub label: String,
+    pub modified_count: usize,
+    pub created_count: usize,
+    pub snapshot_bytes: usize,
+    pub files: Vec<String>,
+}
+
+/// Computes a lightweight inspection summary of a checkpoint without touching disk.
+#[must_use]
+pub fn checkpoint_summary(checkpoint: &TurnCheckpoint) -> CheckpointSummary {
+    let mut modified_count = 0usize;
+    let mut created_count = 0usize;
+    let mut snapshot_bytes = 0usize;
+    let mut files = Vec::with_capacity(checkpoint.files.len());
+    for file in &checkpoint.files {
+        if file.existed {
+            modified_count += 1;
+            snapshot_bytes = snapshot_bytes.saturating_add(
+                file.utf8_content
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .saturating_add(file.raw_bytes.as_ref().map_or(0, Vec::len)),
+            );
+        } else {
+            created_count += 1;
+        }
+        files.push(file.relative_path.clone());
+    }
+    CheckpointSummary {
+        id: checkpoint.id.clone(),
+        created_at: checkpoint.created_at,
+        label: checkpoint.label.clone(),
+        modified_count,
+        created_count,
+        snapshot_bytes,
+        files,
+    }
+}
+
 /// Undo the most recent file checkpoint for `session_id`, restoring modified files
 /// and removing files newly created during that turn.
 pub fn undo_latest_checkpoint(
@@ -154,6 +197,26 @@ pub fn undo_latest_checkpoint(
     let Some(checkpoint) = store.checkpoints.pop() else {
         return Ok(None);
     };
+    let report = apply_checkpoint(project_root, &checkpoint)?;
+    save_store(project_root, session_id, &store)?;
+    Ok(Some((checkpoint, report)))
+}
+
+/// Undo a specific checkpoint by its `checkpoint_id` without discarding unrelated checkpoints.
+pub fn undo_checkpoint_by_id(
+    project_root: &Path,
+    session_id: &str,
+    checkpoint_id: &str,
+) -> io::Result<Option<(TurnCheckpoint, RestoreReport)>> {
+    let mut store = load_store(project_root, session_id)?;
+    let Some(index) = store
+        .checkpoints
+        .iter()
+        .position(|checkpoint| checkpoint.id == checkpoint_id)
+    else {
+        return Ok(None);
+    };
+    let checkpoint = store.checkpoints.remove(index);
     let report = apply_checkpoint(project_root, &checkpoint)?;
     save_store(project_root, session_id, &store)?;
     Ok(Some((checkpoint, report)))
@@ -354,6 +417,53 @@ mod tests {
             TurnCheckpointRecorder::new(root.clone(), "sess-2".into(), "escape".into());
         recorder.record_before_mutation("../outside.txt");
         assert!(recorder.commit().expect("commit").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summarizes_and_undoes_specific_checkpoint_by_id() {
+        let root = temp_project("by-id");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "a-v1").unwrap();
+        std::fs::write(&b, "b-v1").unwrap();
+
+        let mut recorder =
+            TurnCheckpointRecorder::new(root.clone(), "sess-3".into(), "turn 1".into());
+        recorder.record_before_mutation("a.txt");
+        std::fs::write(&a, "a-v2").unwrap();
+        recorder.record_before_mutation("new.txt");
+        std::fs::write(root.join("new.txt"), "created").unwrap();
+        let cp1 = recorder.commit().unwrap().unwrap();
+
+        recorder.reset("turn 2".into());
+        recorder.record_before_mutation("b.txt");
+        std::fs::write(&b, "b-v2").unwrap();
+        let cp2 = recorder.commit().unwrap().unwrap();
+
+        let summary = super::checkpoint_summary(&cp1);
+        assert_eq!(summary.modified_count, 1);
+        assert_eq!(summary.created_count, 1);
+        assert_eq!(summary.snapshot_bytes, 4);
+        assert_eq!(summary.files, vec!["a.txt", "new.txt"]);
+
+        assert!(super::undo_checkpoint_by_id(&root, "sess-3", "missing-id")
+            .unwrap()
+            .is_none());
+        let (undone, report) = super::undo_checkpoint_by_id(&root, "sess-3", &cp1.id)
+            .unwrap()
+            .expect("cp1 undone");
+        assert_eq!(undone.id, cp1.id);
+        assert_eq!(report.restored_files, 1);
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a-v1");
+        assert!(!root.join("new.txt").exists());
+        // cp2 remains intact and untouched.
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b-v2");
+        let remaining = list_checkpoints(&root, "sess-3").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, cp2.id);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
