@@ -71,7 +71,7 @@ thread_local! {
         RefCell::new(HighlightCacheState::default());
 }
 
-fn hash_str(text: &str) -> u64 {
+pub(crate) fn hash_str(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()

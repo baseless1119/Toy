@@ -1,7 +1,8 @@
-use std::cell::RefCell;
+mod diff_preview;
+mod tools;
+
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense, Stroke,
@@ -9,19 +10,35 @@ use eframe::egui::{
 };
 use runtime::MessageRole;
 
+use diff_preview::{cached_memory_body, compact_preview_chars, CachedMemoryBody};
+pub use tools::show_output_viewer;
+use tools::{card_scroll, tools_card, ToolView};
+
 use crate::app::{DisplayMessage, SessionPlan, ToyApp};
 use crate::theme::{self, Tokens};
 use crate::ui::icons::{self, Icon};
 use crate::ui::{centered, CHAT_MAX_WIDTH};
 use crate::worker::PlanStepStatus;
 
-const MAX_CHAT_PARSE_CACHE_ENTRIES: usize = 256;
 const MAX_MESSAGE_HEIGHT_CACHE_ENTRIES: usize = 2048;
 const CHAT_VIEWPORT_BUFFER_PX: f32 = 600.0;
 
 thread_local! {
     static MESSAGE_HEIGHT_CACHE: std::cell::RefCell<HashMap<u64, f32>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+fn hash_text_sample(text: &str, hasher: &mut DefaultHasher) {
+    let bytes = text.as_bytes();
+    bytes.len().hash(hasher);
+    if bytes.len() <= 4096 {
+        bytes.hash(hasher);
+    } else {
+        let mid = bytes.len() / 2;
+        bytes[..64].hash(hasher);
+        bytes[mid.saturating_sub(32)..mid.saturating_add(32).min(bytes.len())].hash(hasher);
+        bytes[bytes.len() - 64..].hash(hasher);
+    }
 }
 
 fn message_height_key(
@@ -35,275 +52,31 @@ fn message_height_key(
     session_hash.hash(&mut hasher);
     message.source_index.hash(&mut hasher);
     std::mem::discriminant(&message.role).hash(&mut hasher);
-    message.text.len().hash(&mut hasher);
-    message
-        .thinking
-        .as_ref()
-        .map_or(0usize, String::len)
-        .hash(&mut hasher);
+    hash_text_sample(&message.text, &mut hasher);
+    match &message.thinking {
+        Some(thinking) => {
+            true.hash(&mut hasher);
+            hash_text_sample(thinking, &mut hasher);
+        }
+        None => false.hash(&mut hasher),
+    }
     message.tools.len().hash(&mut hasher);
     for tool in &message.tools {
-        tool.name.len().hash(&mut hasher);
-        tool.input.len().hash(&mut hasher);
-        tool.output
-            .as_ref()
-            .map_or(0usize, |(out, err)| out.len() ^ usize::from(*err))
-            .hash(&mut hasher);
+        tool.name.hash(&mut hasher);
+        hash_text_sample(&tool.input, &mut hasher);
+        match &tool.output {
+            Some((out, err)) => {
+                err.hash(&mut hasher);
+                hash_text_sample(out, &mut hasher);
+            }
+            None => 0u8.hash(&mut hasher),
+        }
     }
     message.reply_time.is_some().hash(&mut hasher);
     width_bucket.hash(&mut hasher);
     last_assistant.hash(&mut hasher);
     show_header.hash(&mut hasher);
     hasher.finish()
-}
-
-#[derive(Clone)]
-enum CachedMemoryBody {
-    Markdown(Arc<str>),
-    PrettyJson(Arc<str>),
-}
-
-#[derive(Clone)]
-struct ParsedDiffPreview {
-    path: String,
-    added: usize,
-    removed: usize,
-    lines: Vec<(DiffLineKind, String)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffLineKind {
-    Removed,
-    Added,
-}
-
-type DiffCacheMap = HashMap<u64, (String, Option<Arc<ParsedDiffPreview>>)>;
-
-thread_local! {
-    static BASH_COMMAND_CACHE: RefCell<HashMap<u64, (String, Arc<str>)>> =
-        RefCell::new(HashMap::new());
-    static MEMORY_BODY_CACHE: RefCell<HashMap<u64, (String, CachedMemoryBody)>> =
-        RefCell::new(HashMap::new());
-    static DIFF_PREVIEW_CACHE: RefCell<DiffCacheMap> = RefCell::new(HashMap::new());
-}
-
-fn cached_diff_preview(tool_name: &str, input: &str) -> Option<Arc<ParsedDiffPreview>> {
-    if !matches!(tool_name, "edit_file" | "write_file") {
-        return None;
-    }
-    let key = hash_str(input);
-    DIFF_PREVIEW_CACHE.with(|cache| {
-        if let Some((cached_input, preview)) = cache.borrow().get(&key) {
-            if cached_input == input {
-                return preview.clone();
-            }
-        }
-        let parsed = parse_diff_preview(tool_name, input).map(Arc::new);
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_CHAT_PARSE_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, (input.to_owned(), parsed.clone()));
-        parsed
-    })
-}
-
-fn parse_diff_preview(tool_name: &str, input: &str) -> Option<ParsedDiffPreview> {
-    const MAX_DIFF_PREVIEW_LINES: usize = 80;
-    let value = serde_json::from_str::<serde_json::Value>(input).ok()?;
-    let path = ["path", "file_path", "filePath"]
-        .iter()
-        .find_map(|key| value.get(key).and_then(serde_json::Value::as_str))
-        .unwrap_or("(未指定路径)")
-        .to_string();
-    let mut lines = Vec::new();
-    let mut removed = 0usize;
-    let mut added = 0usize;
-    if tool_name == "edit_file" {
-        let old_str = value
-            .get("old_string")
-            .or_else(|| value.get("oldString"))
-            .and_then(serde_json::Value::as_str)?;
-        let new_str = value
-            .get("new_string")
-            .or_else(|| value.get("newString"))
-            .and_then(serde_json::Value::as_str)?;
-        for line in old_str.lines() {
-            removed += 1;
-            if lines.len() < MAX_DIFF_PREVIEW_LINES {
-                lines.push((DiffLineKind::Removed, line.to_string()));
-            }
-        }
-        for line in new_str.lines() {
-            added += 1;
-            if lines.len() < MAX_DIFF_PREVIEW_LINES {
-                lines.push((DiffLineKind::Added, line.to_string()));
-            }
-        }
-    } else if tool_name == "write_file" {
-        let content = value.get("content").and_then(serde_json::Value::as_str)?;
-        for line in content.lines() {
-            added += 1;
-            if lines.len() < MAX_DIFF_PREVIEW_LINES {
-                lines.push((DiffLineKind::Added, line.to_string()));
-            }
-        }
-    } else {
-        return None;
-    }
-    Some(ParsedDiffPreview {
-        path,
-        added,
-        removed,
-        lines,
-    })
-}
-
-fn render_diff_card(ui: &mut egui::Ui, diff: &ParsedDiffPreview, t: &Tokens) {
-    let added_bg = Color32::from_rgba_unmultiplied(63, 185, 80, 28);
-    let removed_bg = Color32::from_rgba_unmultiplied(248, 81, 73, 28);
-    egui::Frame::new()
-        .fill(t.code_bg)
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&diff.path)
-                        .monospace()
-                        .size(theme::TEXT_SMALL)
-                        .strong()
-                        .color(t.text),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if diff.removed > 0 {
-                        ui.label(
-                            RichText::new(format!("-{}", diff.removed))
-                                .monospace()
-                                .size(theme::TEXT_SMALL)
-                                .color(t.danger),
-                        );
-                    }
-                    if diff.added > 0 {
-                        ui.label(
-                            RichText::new(format!("+{}", diff.added))
-                                .monospace()
-                                .size(theme::TEXT_SMALL)
-                                .color(t.success),
-                        );
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical()
-                .id_salt(("diff_preview", &diff.path, diff.added, diff.removed))
-                .max_height(220.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    for (kind, line) in &diff.lines {
-                        let (prefix, bg, fg) = match kind {
-                            DiffLineKind::Removed => ("-", removed_bg, t.danger),
-                            DiffLineKind::Added => ("+", added_bg, t.success),
-                        };
-                        egui::Frame::new()
-                            .fill(bg)
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("{prefix} {line}"))
-                                            .monospace()
-                                            .size(theme::TEXT_SMALL)
-                                            .color(fg),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                    }
-                    let total = diff.added + diff.removed;
-                    if total > diff.lines.len() {
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "… 还有 {} 行变更（切换「参数」或点击「查看完整内容」阅读全部）",
-                                total - diff.lines.len()
-                            ))
-                            .size(theme::TEXT_SMALL)
-                            .color(t.text_faint),
-                        );
-                    }
-                });
-        });
-}
-
-fn hash_str(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn cached_memory_body(text: &str) -> CachedMemoryBody {
-    let key = hash_str(text);
-    MEMORY_BODY_CACHE.with(|cache| {
-        if let Some((cached_input, body)) = cache.borrow().get(&key) {
-            if cached_input == text {
-                return body.clone();
-            }
-        }
-        let body = match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(serde_json::Value::String(body)) => CachedMemoryBody::Markdown(Arc::from(body)),
-            Ok(value) if value.is_object() || value.is_array() => CachedMemoryBody::PrettyJson(
-                Arc::from(serde_json::to_string_pretty(&value).unwrap_or_default()),
-            ),
-            _ => CachedMemoryBody::Markdown(Arc::from(text)),
-        };
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_CHAT_PARSE_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, (text.to_owned(), body.clone()));
-        body
-    })
-}
-
-/// 将任意长文本折叠空白并截取前 `max_chars` 个字符，避免对大参数先全量 `split_whitespace().collect()`。
-fn compact_preview_chars(input: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(max_chars.min(input.len()));
-    let mut count = 0usize;
-    let mut need_space = false;
-    let mut truncated = false;
-
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            if count > 0 {
-                need_space = true;
-            }
-            continue;
-        }
-        if need_space {
-            if count >= max_chars {
-                truncated = true;
-                break;
-            }
-            out.push(' ');
-            count += 1;
-            need_space = false;
-        }
-        if count >= max_chars {
-            truncated = true;
-            break;
-        }
-        out.push(ch);
-        count += 1;
-    }
-
-    if truncated {
-        out.push('…');
-    }
-    out
 }
 
 fn show_plan_card(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -1047,507 +820,6 @@ fn toy_avatar(ui: &mut egui::Ui, size: f32, _t: &Tokens) {
     }
 }
 
-/// 卡片内部的滚动条：只用一根细滑块，不画那条不透明的黑色轨道。
-/// 实心滚动条的轨道用的是 `extreme_bg_color`，在卡片里会像一条黑边戳出来。
-fn card_scroll(ui: &mut egui::Ui, t: &Tokens) {
-    let mut scroll = ui.style().spacing.scroll;
-    scroll.floating = true;
-    scroll.floating_width = 6.0;
-    // 悬停时不要涨到全局的 16px，否则滑块会盖住内容。
-    scroll.bar_width = 8.0;
-    scroll.floating_allocated_width = 12.0;
-    // 滑块再往里收一点，避免贴着卡片边框和圆角。
-    scroll.bar_outer_margin = 6.0;
-    scroll.bar_inner_margin = 2.0;
-    scroll.dormant_handle_opacity = 1.0;
-    scroll.active_handle_opacity = 1.0;
-    scroll.interact_handle_opacity = 1.0;
-    scroll.dormant_background_opacity = 0.0;
-    scroll.active_background_opacity = 0.0;
-    scroll.interact_background_opacity = 0.0;
-    scroll.handle_min_length = 20.0;
-    ui.spacing_mut().scroll = scroll;
-    ui.visuals_mut().widgets.inactive.bg_fill = t.border_strong;
-}
-
-struct ToolView<'a> {
-    name: &'a str,
-    input: &'a str,
-    output: Option<&'a (String, bool)>,
-}
-
-/// 同一轮的工具调用收进一张可批量折叠的卡片，长输出使用预览和独立查看窗口。
-#[allow(clippy::too_many_lines)]
-fn tools_card(ui: &mut egui::Ui, tools: &[ToolView<'_>], salt: u64, t: &Tokens) {
-    if tools.is_empty() {
-        return;
-    }
-    let has_error = tools
-        .iter()
-        .any(|tool| matches!(tool.output, Some((_, true))));
-    let all_done = tools.iter().all(|tool| tool.output.is_some());
-    let all_bash = tools.iter().all(|tool| tool.name == "bash");
-
-    egui::Frame::new()
-        .fill(t.bg_panel)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(11, 7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let card_id = ui.make_persistent_id(("tool_calls", salt));
-            let folded_id = card_id.with("folded");
-            let mut folded = ui
-                .data_mut(|d| d.get_persisted::<bool>(folded_id))
-                .unwrap_or(tools.len() == 1);
-            {
-                let header = ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if has_error {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 3.5, t.danger);
-                    } else if all_done {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 3.5, t.success);
-                    } else {
-                        crate::ui::activity_indicator(ui, theme::TEXT_SMALL, t.accent);
-                    }
-                    let (tool_icon_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    icons::paint(
-                        ui.painter(),
-                        tool_icon_rect,
-                        if all_bash {
-                            Icon::Terminal
-                        } else {
-                            Icon::Wrench
-                        },
-                        t.text_dim,
-                        1.4,
-                    );
-                    let title_text = if tools.len() == 1 {
-                        let tool = &tools[0];
-                        let summary = if all_bash {
-                            compact_preview_chars(&bash_command(tool.input), 256)
-                        } else {
-                            summarize_input(tool.input)
-                        };
-                        crate::ui::fit_text(
-                            ui,
-                            &format!("{} · {}", tool.name, summary),
-                            (ui.available_width() - 96.0).max(42.0),
-                            &egui::FontId::proportional(theme::TEXT_SMALL),
-                        )
-                    } else if all_bash {
-                        format!("bash · {} 个调用", tools.len())
-                    } else {
-                        format!("工具调用 · {} 个", tools.len())
-                    };
-                    ui.label(
-                        RichText::new(title_text)
-                            .size(theme::TEXT_SMALL)
-                            .strong()
-                            .color(t.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (chev_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        icons::paint(
-                            ui.painter(),
-                            chev_rect,
-                            if folded {
-                                Icon::ChevronRight
-                            } else {
-                                Icon::ChevronDown
-                            },
-                            t.text_faint,
-                            1.5,
-                        );
-                        if all_done && !has_error && all_bash {
-                            let (rect, response) =
-                                ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                            icons::paint(ui.painter(), rect, Icon::Check, t.success, 1.7);
-                            response.on_hover_text("全部完成");
-                            return;
-                        }
-                        let (label, color) = if has_error {
-                            ("有失败", t.danger)
-                        } else if all_done {
-                            ("完成", t.text_faint)
-                        } else {
-                            ("运行中", t.accent)
-                        };
-                        ui.label(RichText::new(label).size(theme::TEXT_SMALL).color(color));
-                    });
-                });
-                let toggle =
-                    ui.interact(header.response.rect, card_id.with("toggle"), Sense::click());
-                if toggle.clicked() {
-                    folded = !folded;
-                    ui.data_mut(|d| d.insert_persisted(folded_id, folded));
-                }
-                toggle
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(if folded {
-                        "展开工具调用卡片"
-                    } else {
-                        "折叠工具调用卡片"
-                    });
-            }
-
-            if folded {
-                return;
-            }
-            ui.add_space(6.0);
-            if tools.len() > 1 {
-                ui.horizontal(|ui| {
-                    let expand = ui.small_button("展开全部").clicked();
-                    let collapse = ui.small_button("收起全部").clicked();
-                    if expand || collapse {
-                        for index in 0..tools.len() {
-                            let id = card_id.with(index);
-                            ui.data_mut(|data| data.insert_persisted(id, expand));
-                        }
-                    }
-                });
-            }
-            card_scroll(ui, t);
-            egui::ScrollArea::vertical()
-                .id_salt(card_id)
-                .min_scrolled_height(220.0)
-                .max_height(360.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 7.0;
-                    for (index, tool) in tools.iter().enumerate() {
-                        if tools.len() == 1 {
-                            tool_details(ui, tool, card_id.with(index), t);
-                        } else {
-                            tool_row(ui, tool, card_id.with(index), t);
-                        }
-                    }
-                });
-        });
-    ui.add_space(2.0);
-}
-
-fn tool_row(ui: &mut egui::Ui, tool: &ToolView<'_>, id: egui::Id, t: &Tokens) {
-    let open = ui.data_mut(|data| *data.get_persisted_mut_or_default::<bool>(id));
-    let is_bash = tool.name == "bash";
-    let command = if is_bash {
-        bash_command(tool.input)
-    } else {
-        Arc::from(summarize_input(tool.input))
-    };
-
-    egui::Frame::new()
-        .fill(if open {
-            t.bg_elevated
-        } else {
-            Color32::TRANSPARENT
-        })
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(6, 4))
-        .show(ui, |ui| {
-            let header = ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    match tool.output {
-                        Some((_, true)) => {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 3.5, t.danger);
-                        }
-                        Some(_) => {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 3.5, t.success);
-                        }
-                        None => {
-                            crate::ui::activity_indicator(ui, theme::TEXT_SMALL, t.accent);
-                        }
-                    }
-                    ui.label(
-                        RichText::new(tool.name)
-                            .size(theme::TEXT_SMALL)
-                            .strong()
-                            .color(t.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        icons::paint(
-                            ui.painter(),
-                            rect,
-                            if open {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            t.text_faint,
-                            1.4,
-                        );
-                        let (label, color) = match tool.output {
-                            Some((_, true)) => ("失败", t.danger),
-                            Some(_) => ("完成", t.text_dim),
-                            None => ("运行中", t.text_dim),
-                        };
-                        ui.label(RichText::new(label).size(theme::TEXT_SMALL).color(color));
-                    });
-                });
-                // 收起时保留单行命令预览。
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(command.as_ref())
-                            .monospace()
-                            .size(theme::TEXT_SMALL)
-                            .color(t.text_dim),
-                    )
-                    .wrap_mode(if open {
-                        egui::TextWrapMode::Wrap
-                    } else {
-                        egui::TextWrapMode::Truncate
-                    }),
-                );
-            });
-            let response = ui.interact(header.response.rect, id.with("toggle"), Sense::click());
-            if response.clicked() {
-                ui.data_mut(|data| data.insert_persisted(id, !open));
-            }
-            response
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if open {
-                    "点击收起参数与输出"
-                } else {
-                    "点击展开参数与输出"
-                });
-
-            if open {
-                tool_details(ui, tool, id, t);
-            }
-        });
-}
-
-fn tool_details(ui: &mut egui::Ui, tool: &ToolView<'_>, id: egui::Id, t: &Tokens) {
-    let is_bash = tool.name == "bash";
-    let diff = cached_diff_preview(tool.name, tool.input);
-    ui.add_space(6.0);
-    if is_bash {
-        let command = bash_command(tool.input);
-        ui.push_id(id.with("command"), |ui| {
-            crate::markdown::code_panel(ui, "bash", output_preview(&command), &command, t);
-        });
-        ui.add_space(4.0);
-    }
-    let has_output = tool.output.is_some();
-    let tab_id = id.with("tool_tab_v2");
-    // 0 = 变更 Diff（仅 edit_file/write_file），1 = 输出，2 = 参数
-    let default_tab: u8 = if diff.is_some() {
-        0
-    } else if has_output {
-        1
-    } else {
-        2
-    };
-    let mut active_tab = ui.data(|d| d.get_temp::<u8>(tab_id)).unwrap_or(default_tab);
-    if active_tab == 0 && diff.is_none() {
-        active_tab = if has_output { 1 } else { 2 };
-    }
-    if active_tab == 1 && !has_output {
-        active_tab = if diff.is_some() { 0 } else { 2 };
-    }
-    if diff.is_some() || has_output {
-        ui.horizontal(|ui| {
-            if diff.is_some()
-                && ui
-                    .selectable_label(
-                        active_tab == 0,
-                        RichText::new("变更").size(theme::TEXT_SMALL),
-                    )
-                    .clicked()
-            {
-                active_tab = 0;
-                ui.data_mut(|d| d.insert_temp(tab_id, 0u8));
-            }
-            if has_output
-                && ui
-                    .selectable_label(
-                        active_tab == 1,
-                        RichText::new("输出").size(theme::TEXT_SMALL),
-                    )
-                    .clicked()
-            {
-                active_tab = 1;
-                ui.data_mut(|d| d.insert_temp(tab_id, 1u8));
-            }
-            if ui
-                .selectable_label(
-                    active_tab == 2,
-                    RichText::new("参数").size(theme::TEXT_SMALL),
-                )
-                .clicked()
-            {
-                active_tab = 2;
-                ui.data_mut(|d| d.insert_temp(tab_id, 2u8));
-            }
-        });
-    }
-    match active_tab {
-        0 => {
-            if let Some(diff) = diff.as_deref() {
-                render_diff_card(ui, diff, t);
-            }
-        }
-        1 => {
-            if let Some((text, is_error)) = tool.output {
-                code_section(
-                    ui,
-                    "输出",
-                    text,
-                    t,
-                    if is_bash { "bash" } else { "text" },
-                    if *is_error { t.danger } else { t.text_dim },
-                );
-            }
-        }
-        _ => {
-            code_section(ui, "参数", tool.input, t, "json", t.text_dim);
-        }
-    }
-}
-
-/// 从 bash 的 JSON 参数中取出完整 command；解析失败时退回原始输入。
-fn bash_command(input: &str) -> Arc<str> {
-    let key = hash_str(input);
-    BASH_COMMAND_CACHE.with(|cache| {
-        if let Some((cached_input, command)) = cache.borrow().get(&key) {
-            if cached_input == input {
-                return Arc::clone(command);
-            }
-        }
-        let command: Arc<str> = serde_json::from_str::<serde_json::Value>(input)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("command")
-                    .and_then(|command| command.as_str())
-                    .map(Arc::from)
-            })
-            .unwrap_or_else(|| Arc::from(input));
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_CHAT_PARSE_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, (input.to_owned(), Arc::clone(&command)));
-        command
-    })
-}
-
-fn code_section(
-    ui: &mut egui::Ui,
-    label: &str,
-    text: &str,
-    t: &Tokens,
-    lang: &str,
-    color: Color32,
-) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(theme::TEXT_SMALL).color(color));
-        if ui.small_button("查看完整内容").clicked() {
-            let viewer = OutputViewer {
-                lang: lang.to_owned(),
-                formatted: serde_json::from_str::<serde_json::Value>(text)
-                    .ok()
-                    .filter(|v| v.is_object() || v.is_array())
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok()),
-                title: label.to_owned(),
-                text: std::sync::Arc::from(text),
-            };
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(output_viewer_id(), viewer));
-        }
-    });
-    let preview = output_preview(text);
-    ui.push_id((label, ui.next_auto_id()), |ui| {
-        crate::markdown::code_panel(ui, lang, preview, text, t);
-    });
-    if preview.len() < text.len() {
-        ui.label(
-            RichText::new("已显示内容预览，点击「查看完整内容」阅读全部")
-                .size(theme::TEXT_SMALL)
-                .color(t.text_faint),
-        );
-    }
-}
-
-fn output_preview(text: &str) -> &str {
-    let by_chars = text
-        .char_indices()
-        .nth(1200)
-        .map_or(text.len(), |(index, _)| index);
-    let by_lines = text
-        .match_indices('\n')
-        .nth(11)
-        .map_or(text.len(), |(index, _)| index);
-    &text[..by_chars.min(by_lines)]
-}
-
-#[derive(Clone)]
-struct OutputViewer {
-    lang: String,
-    formatted: Option<String>,
-    title: String,
-    text: std::sync::Arc<str>,
-}
-
-fn output_viewer_id() -> egui::Id {
-    egui::Id::new("tool_output_viewer")
-}
-
-pub fn show_output_viewer(ctx: &egui::Context, t: &Tokens) {
-    let viewer = ctx.data(|data| data.get_temp::<OutputViewer>(output_viewer_id()));
-    let Some(viewer) = viewer else {
-        return;
-    };
-    let mut open = true;
-    egui::Window::new(format!("完整{}", viewer.title))
-        .id(output_viewer_id())
-        .open(&mut open)
-        .default_pos(
-            ctx.content_rect().center()
-                - Vec2::new(380.0, 260.0).min(ctx.content_rect().size() * 0.5),
-        )
-        .frame(
-            egui::Frame::new()
-                .inner_margin(12)
-                .corner_radius(10)
-                .fill(t.bg_panel)
-                .stroke(Stroke::new(1.0, t.border_strong)),
-        )
-        .default_size([760.0, 520.0])
-        .resizable(true)
-        .show(ctx, |ui| {
-            card_scroll(ui, t);
-            crate::markdown::code_panel_virtualized(
-                ui,
-                if viewer.formatted.is_some() {
-                    "json"
-                } else {
-                    &viewer.lang
-                },
-                viewer.formatted.as_deref().unwrap_or(&viewer.text),
-                &viewer.text,
-                t,
-            );
-        });
-    if !open {
-        ctx.data_mut(|data| data.remove::<OutputViewer>(output_viewer_id()));
-    }
-}
-
-fn summarize_input(input: &str) -> String {
-    compact_preview_chars(input, 64)
-}
-
 fn user_card(ui: &mut egui::Ui, text: &str, t: &Tokens) {
     let width = ui.available_width();
     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
@@ -1987,5 +1259,24 @@ mod scroll_input_tests {
             output.textures_delta.clear();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn same_length_message_edits_produce_distinct_height_keys() {
+        let base = crate::app::DisplayMessage {
+            source_index: 1,
+            role: runtime::MessageRole::Assistant,
+            text: "alpha beta".into(),
+            thinking: None,
+            tools: Vec::new(),
+            reply_time: None,
+        };
+        let mut edited = base.clone();
+        edited.text = "gamma delt".into();
+        assert_eq!(base.text.len(), edited.text.len());
+        assert_ne!(
+            super::message_height_key(7, &base, 80, false, true),
+            super::message_height_key(7, &edited, 80, false, true),
+        );
     }
 }
