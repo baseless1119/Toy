@@ -981,11 +981,12 @@ async fn expect_success_with_retry_after(
 }
 
 fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    retry_after_from_value(raw, std::time::SystemTime::now())
+}
+
+fn retry_after_from_value(raw: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let raw = raw.trim();
     if let Ok(seconds) = raw.parse::<u64>() {
         return Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECS)));
     }
@@ -996,7 +997,121 @@ fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Dura
             ));
         }
     }
-    None
+    let target_unix = parse_http_date_unix(raw)?;
+    let now_unix = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())?;
+    let delta = target_unix.saturating_sub(now_unix);
+    if delta <= 0 {
+        return Some(Duration::ZERO);
+    }
+    let seconds = u64::try_from(delta).unwrap_or(MAX_RETRY_AFTER_SECS);
+    Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECS)))
+}
+
+/// Parses RFC 7231 HTTP-date (`IMF-fixdate`, `RFC 850`, and `asctime`) into UTC Unix seconds.
+fn parse_http_date_unix(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    // RFC 850:     "Sunday, 06-Nov-94 08:49:37 GMT"
+    if let Some((_, rest)) = trimmed.split_once(',') {
+        let mut parts = rest.split_whitespace();
+        let date_or_day = parts.next()?;
+        if date_or_day.contains('-') {
+            let mut date_parts = date_or_day.split('-');
+            let day: u32 = date_parts.next()?.parse().ok()?;
+            let month = parse_http_month(date_parts.next()?)?;
+            let yy: i64 = date_parts.next()?.parse().ok()?;
+            if date_parts.next().is_some() || !(0..=99).contains(&yy) {
+                return None;
+            }
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (hour, min, sec) = parse_hms(parts.next()?)?;
+            if parts.next()? != "GMT" || parts.next().is_some() {
+                return None;
+            }
+            return utc_unix_seconds(year, month, day, hour, min, sec);
+        }
+        let day: u32 = date_or_day.parse().ok()?;
+        let month = parse_http_month(parts.next()?)?;
+        let year: i64 = parts.next()?.parse().ok()?;
+        let (hour, min, sec) = parse_hms(parts.next()?)?;
+        if parts.next()? != "GMT" || parts.next().is_some() {
+            return None;
+        }
+        return utc_unix_seconds(year, month, day, hour, min, sec);
+    }
+
+    // ANSI C asctime: "Sun Nov  6 08:49:37 1994"
+    let mut parts = trimmed.split_whitespace();
+    let _weekday = parts.next()?;
+    let month = parse_http_month(parts.next()?)?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let (hour, min, sec) = parse_hms(parts.next()?)?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    utc_unix_seconds(year, month, day, hour, min, sec)
+}
+
+fn parse_http_month(token: &str) -> Option<u32> {
+    match token {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(token: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = token.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let min: u32 = parts.next()?.parse().ok()?;
+    let sec: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    Some((hour, min, sec))
+}
+
+/// Howard Hinnant civil-from-days inverse: UTC calendar date to Unix epoch seconds.
+fn utc_unix_seconds(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || year < 1970 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let yoe = adjusted_year - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
+    Some(total_secs)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1169,6 +1284,38 @@ mod tests {
                 .retry_delay_for_attempt(1, Some(Duration::from_millis(50)))
                 .expect("floor backoff"),
             Duration::from_millis(200)
+        );
+    }
+
+    #[test]
+    fn retry_after_parses_rfc7231_http_dates() {
+        // 1994-11-06T08:49:37Z == 784_111_777
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(784_111_765);
+        for raw in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            assert_eq!(
+                super::retry_after_from_value(raw, now),
+                Some(Duration::from_secs(12)),
+                "header={raw}"
+            );
+        }
+        let later = std::time::UNIX_EPOCH + Duration::from_secs(784_111_801);
+        assert_eq!(
+            super::retry_after_from_value("Sun, 06 Nov 1994 08:49:37 GMT", later),
+            Some(Duration::ZERO)
+        );
+        let earlier = std::time::UNIX_EPOCH + Duration::from_secs(784_111_000);
+        assert_eq!(
+            super::retry_after_from_value("Sun, 06 Nov 1994 08:49:37 GMT", earlier),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(super::retry_after_from_value("not-a-date", now), None);
+        assert_eq!(
+            super::retry_after_from_value("Tue, 29 Feb 2023 00:00:00 GMT", now),
+            None
         );
     }
 
