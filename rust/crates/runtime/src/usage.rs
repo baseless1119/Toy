@@ -422,6 +422,99 @@ pub struct UsageBreakdown {
     pub uses_fallback_pricing: bool,
 }
 
+/// Streaming latency and throughput metrics, measuring decode speed strictly from
+/// the first streamed chunk (excluding TTFT), inspired by `OpenCode` 2.6.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamMetrics {
+    pub ttft_ms: Option<u64>,
+    pub total_ms: u64,
+    pub output_tokens: u32,
+    pub chunks: u32,
+}
+
+impl StreamMetrics {
+    #[must_use]
+    pub fn from_durations(
+        ttft: Option<std::time::Duration>,
+        total: std::time::Duration,
+        output_tokens: u32,
+        chunks: u32,
+    ) -> Self {
+        Self {
+            ttft_ms: ttft.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            total_ms: u64::try_from(total.as_millis()).unwrap_or(u64::MAX),
+            output_tokens,
+            chunks,
+        }
+    }
+
+    /// Decode throughput (`tokens / second`) measured strictly after the first token.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn tokens_per_second(&self) -> f64 {
+        let decode_ms = self.total_ms.saturating_sub(self.ttft_ms.unwrap_or(0));
+        if decode_ms == 0 || self.output_tokens == 0 {
+            return 0.0;
+        }
+        f64::from(self.output_tokens) / (decode_ms as f64 / 1000.0)
+    }
+
+    #[must_use]
+    pub fn formatted_summary(&self) -> String {
+        let ttft = self
+            .ttft_ms
+            .map_or_else(|| "n/a".to_string(), |ms| format!("{ms}ms"));
+        format!(
+            "TTFT {ttft} | {:.1} tok/s | {} tok | {}ms",
+            self.tokens_per_second(),
+            self.output_tokens,
+            self.total_ms,
+        )
+    }
+}
+
+/// Stateful recorder for a single streamed model response.
+#[derive(Debug, Clone)]
+pub struct StreamMetricsRecorder {
+    started: std::time::Instant,
+    first_chunk: Option<std::time::Instant>,
+    chunks: u32,
+}
+
+impl Default for StreamMetricsRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamMetricsRecorder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            first_chunk: None,
+            chunks: 0,
+        }
+    }
+
+    pub fn record_chunk(&mut self) {
+        if self.first_chunk.is_none() {
+            self.first_chunk = Some(std::time::Instant::now());
+        }
+        self.chunks = self.chunks.saturating_add(1);
+    }
+
+    #[must_use]
+    pub fn finish(self, output_tokens: u32) -> StreamMetrics {
+        let now = std::time::Instant::now();
+        let ttft = self
+            .first_chunk
+            .map(|instant| instant.saturating_duration_since(self.started));
+        let total = now.saturating_duration_since(self.started);
+        StreamMetrics::from_durations(ttft, total, output_tokens, self.chunks)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::default_trait_access)]
 mod tests {
@@ -614,5 +707,36 @@ mod tests {
             assert_eq!(format_usd(total), expected, "model={model}");
         }
         assert!(pricing_for_model("totally-unknown-model").is_none());
+    }
+
+    #[test]
+    fn computes_stream_ttft_and_decode_throughput() {
+        use std::time::Duration;
+        let metrics = super::StreamMetrics::from_durations(
+            Some(Duration::from_millis(400)),
+            Duration::from_millis(2400),
+            100,
+            12,
+        );
+        assert_eq!(metrics.ttft_ms, Some(400));
+        assert_eq!(metrics.total_ms, 2400);
+        // Decode time is 2400 - 400 = 2000ms -> 50.0 tok/s.
+        assert!((metrics.tokens_per_second() - 50.0).abs() < 1e-9);
+        assert_eq!(
+            metrics.formatted_summary(),
+            "TTFT 400ms | 50.0 tok/s | 100 tok | 2400ms"
+        );
+
+        let zero = super::StreamMetrics::from_durations(None, Duration::from_millis(0), 0, 0);
+        assert!((zero.tokens_per_second() - 0.0).abs() < f64::EPSILON);
+        assert!(zero.formatted_summary().starts_with("TTFT n/a"));
+
+        let mut recorder = super::StreamMetricsRecorder::new();
+        recorder.record_chunk();
+        recorder.record_chunk();
+        let captured = recorder.finish(10);
+        assert_eq!(captured.chunks, 2);
+        assert!(captured.ttft_ms.is_some());
+        assert_eq!(captured.output_tokens, 10);
     }
 }
