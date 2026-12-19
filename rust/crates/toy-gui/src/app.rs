@@ -2551,13 +2551,11 @@ fn detect_preset_index(settings: &Settings) -> usize {
 fn open_with_system(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
         // start 会把第一个带引号的参数当作窗口标题，先传空标题避免路径被吞掉。
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .creation_flags(0x0800_0000)
-            .spawn()?;
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]).arg(path);
+        runtime::hide_console_window(&mut command);
+        command.spawn()?;
     }
     #[cfg(target_os = "macos")]
     {
