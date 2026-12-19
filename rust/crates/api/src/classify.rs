@@ -168,6 +168,60 @@ pub fn is_gateway_turn_timeout_message(message: &str) -> bool {
         .contains("timed out waiting for the codex turn")
 }
 
+/// 根据上游错误文本返回简明可执行的中文排查建议，供 CLI/GUI/桥接层复用。
+#[must_use]
+pub fn error_remediation_hint(message: &str) -> Option<&'static str> {
+    if is_context_overflow_message(message) {
+        return Some("上下文超出模型窗口：请运行 /compact 压缩历史或切换更大窗口模型。");
+    }
+    if is_gateway_turn_timeout_message(message) {
+        return Some("网关等待本轮完成超时：远端线程可能仍在运行，请新建会话或稍后重试。");
+    }
+    if is_remote_thread_lost_message(message) {
+        return Some("远端会话已过期或网关已重启：请重新发送以自动重建线程。");
+    }
+    let lower = message.to_ascii_lowercase();
+    let has_transient_body = TRANSIENT_BODY_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if !has_transient_body
+        && AUTH_FAILURE_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+    {
+        return Some("鉴权失败（401/403）：请检查设置中的 API Key / Token、余额及网关访问权限。");
+    }
+    if lower.contains("certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("tls")
+    {
+        return Some(
+            "TLS 证书校验失败：请在设置中配置正确的自定义 CA 证书路径（PEM）或检查系统时间。",
+        );
+    }
+    if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("throttling")
+        || lower.contains("too many requests")
+        || lower.contains("too many tokens, please wait")
+        || lower.contains("overloaded")
+        || lower.contains("529")
+    {
+        return Some("触发速率限制或上游繁忙：请稍候重试，或切换到备用模型/服务商。");
+    }
+    if lower.contains("econnrefused")
+        || lower.contains("econnreset")
+        || lower.contains("etimedout")
+        || lower.contains("proxy")
+        || lower.contains("timed out")
+        || lower.contains("dns")
+    {
+        return Some("网络连接或代理异常：请检查代理配置、no_proxy 列表及上游服务可达性。");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -261,5 +315,39 @@ mod tests {
             reported_context_limit("input exceeds the context limit (50 tokens)"),
             None
         );
+    }
+
+    #[test]
+    fn error_remediation_hint_maps_common_failures_to_actionable_advice() {
+        assert!(super::error_remediation_hint("prompt is too long")
+            .unwrap()
+            .contains("/compact"));
+        assert!(
+            super::error_remediation_hint("Timed out waiting for the Codex turn")
+                .unwrap()
+                .contains("新建会话")
+        );
+        assert!(super::error_remediation_hint("Thread Not Found")
+            .unwrap()
+            .contains("重建线程"));
+        assert!(
+            super::error_remediation_hint("anthropic api returned 401: invalid api key")
+                .unwrap()
+                .contains("API Key")
+        );
+        assert!(
+            super::error_remediation_hint("invalid peer certificate: Unknown Issuer")
+                .unwrap()
+                .contains("CA 证书")
+        );
+        assert!(
+            super::error_remediation_hint("ThrottlingException: Too many tokens, please wait")
+                .unwrap()
+                .contains("速率限制")
+        );
+        assert!(super::error_remediation_hint("connect ECONNREFUSED")
+            .unwrap()
+            .contains("代理"));
+        assert!(super::error_remediation_hint("totally custom bug").is_none());
     }
 }
