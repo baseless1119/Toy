@@ -105,6 +105,8 @@ pub struct ToyApp {
     pub(crate) running: bool,
     /// 每个会话最多一个后台生成任务；切换会话不会中断其他任务。
     pub(crate) turns: HashMap<SessionKey, RunningTurn>,
+    pub(crate) unread_sessions: std::collections::HashSet<SessionKey>,
+    pub(crate) failed_sessions: std::collections::HashSet<SessionKey>,
     pub(crate) pending_permission: Option<PendingPermission>,
     permission_queue: VecDeque<PendingPermission>,
     /// 每个会话当前已批准的执行计划。
@@ -402,6 +404,8 @@ impl ToyApp {
             rename_error: None,
             running: false,
             turns: HashMap::new(),
+            unread_sessions: std::collections::HashSet::new(),
+            failed_sessions: std::collections::HashSet::new(),
             pending_permission: None,
             permission_queue: VecDeque::new(),
             plans: HashMap::new(),
@@ -602,6 +606,8 @@ impl ToyApp {
                 self.save_input_draft();
                 self.current_id = Some(id.to_string());
                 let key = (root.clone(), id.to_string());
+                self.unread_sessions.remove(&key);
+                self.failed_sessions.remove(&key);
                 if let Some(plan) = load_plan(&root, id) {
                     self.plans.insert(key, plan);
                 } else {
@@ -1548,6 +1554,19 @@ impl ToyApp {
         }
     }
 
+    fn record_turn_badge(&mut self, key: &SessionKey, viewing: bool, succeeded: bool) {
+        if viewing {
+            self.unread_sessions.remove(key);
+            self.failed_sessions.remove(key);
+        } else if succeeded {
+            self.failed_sessions.remove(key);
+            self.unread_sessions.insert(key.clone());
+        } else {
+            self.unread_sessions.remove(key);
+            self.failed_sessions.insert(key.clone());
+        }
+    }
+
     fn finish_turn(
         &mut self,
         key: &SessionKey,
@@ -1595,6 +1614,7 @@ impl ToyApp {
             self.refresh_workspace(&key.0);
         }
         self.sync_running();
+        self.record_turn_badge(key, viewing, succeeded);
         if viewing {
             if let Some(error) = save_error {
                 self.set_error(format!("保存失败（内存状态已保留）: {error}"));
@@ -2110,6 +2130,27 @@ impl ToyApp {
         self.rename_buffer = title;
         self.rename_error = None;
         self.pending_rename_session = Some(id.to_string());
+    }
+
+    pub(crate) fn toggle_pin_session(&mut self, root: &std::path::Path, id: &str, pinned: bool) {
+        if let Err(error) = runtime::set_session_pinned(root, id, pinned) {
+            self.set_error(format!("更新置顶状态失败: {error}"));
+            return;
+        }
+        if self.project_root.as_deref() == Some(root) && self.current_id.as_deref() == Some(id) {
+            if let Some(session) = &mut self.session {
+                session.meta.pinned = pinned;
+            }
+        }
+        self.refresh_workspace(root);
+        if self.project_root.as_deref() == Some(root) {
+            self.reload_sessions();
+        }
+        self.status = if pinned {
+            "已置顶会话".to_string()
+        } else {
+            "已取消置顶".to_string()
+        };
     }
 
     pub(crate) fn save_rename_session(&mut self) {

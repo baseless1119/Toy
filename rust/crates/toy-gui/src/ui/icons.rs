@@ -40,6 +40,7 @@ pub enum Icon {
     Undo,
     Info,
     Plug,
+    Pin,
 }
 
 /// Draw a Lucide-inspired monoline vector icon inside `rect` on a unified
@@ -491,6 +492,20 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: 
             );
             closed(body);
             line(vec![p(12.0, 16.7), p(12.0, 20.5)]);
+        }
+        Icon::Pin => {
+            // Crisp diagonal pushpin on 24x24 optical grid.
+            line(vec![p(12.0, 17.0), p(12.0, 21.5)]);
+            closed(vec![
+                p(9.0, 4.0),
+                p(15.0, 4.0),
+                p(14.5, 10.5),
+                p(18.0, 14.0),
+                p(18.0, 16.5),
+                p(6.0, 16.5),
+                p(6.0, 14.0),
+                p(9.5, 10.5),
+            ]);
         }
     }
 }

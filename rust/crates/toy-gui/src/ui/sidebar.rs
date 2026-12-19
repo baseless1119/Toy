@@ -202,6 +202,12 @@ enum SidebarAction {
         root: std::path::PathBuf,
         session_id: String,
     },
+    TogglePinSession {
+        root: std::path::PathBuf,
+        session_id: String,
+        pinned: bool,
+    },
+    CopySessionId(String),
 }
 
 fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -284,7 +290,7 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 
     if let Some(action) = pending {
-        apply_sidebar_action(app, action);
+        apply_sidebar_action(app, ui.ctx(), action);
         return;
     }
     if !visible {
@@ -346,7 +352,7 @@ fn mini_recovery_button(ui: &mut egui::Ui, label: &str, t: &Tokens) -> egui::Res
     .on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn apply_sidebar_action(app: &mut ToyApp, action: SidebarAction) {
+fn apply_sidebar_action(app: &mut ToyApp, ctx: &egui::Context, action: SidebarAction) {
     match action {
         SidebarAction::OpenProject(root) => {
             app.activate_project(&root);
@@ -383,6 +389,17 @@ fn apply_sidebar_action(app: &mut ToyApp, action: SidebarAction) {
             if app.activate_project(&root) {
                 app.pending_delete_session = Some(session_id);
             }
+        }
+        SidebarAction::TogglePinSession {
+            root,
+            session_id,
+            pinned,
+        } => {
+            app.toggle_pin_session(&root, &session_id, pinned);
+        }
+        SidebarAction::CopySessionId(session_id) => {
+            ctx.copy_text(session_id);
+            app.status = "已复制会话 ID".to_string();
         }
     }
 }
@@ -617,7 +634,7 @@ fn session_list(
             continue;
         }
         matched = true;
-        let bucket = bucket_of(summary.updated_at, now);
+        let bucket = bucket_of(summary.pinned, summary.updated_at, now);
         if current_bucket != Some(bucket) {
             if current_bucket.is_some() {
                 ui.add_space(7.0);
@@ -687,6 +704,16 @@ fn session_row(
         rect.center().y
     };
     let mut x = rect.left() + 13.0;
+    if summary.pinned {
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(egui::pos2(x + 5.0, title_y), Vec2::splat(11.5)),
+            Icon::Pin,
+            t.accent,
+            1.35,
+        );
+        x += 16.0;
+    }
     if summary.parent_id.is_some() {
         icons::paint(
             ui.painter(),
@@ -698,10 +725,10 @@ fn session_row(
         x += 17.0;
     }
 
-    let session_running = app
-        .turns
-        .keys()
-        .any(|(path, id)| path == root && id == &summary.id);
+    let key = (root.to_path_buf(), summary.id.clone());
+    let session_running = app.turns.contains_key(&key);
+    let session_failed = !session_running && app.failed_sessions.contains(&key);
+    let session_unread = !session_running && !session_failed && app.unread_sessions.contains(&key);
     let delete_zone = if hovered && !session_running {
         Some(Rect::from_center_size(
             egui::pos2(rect.right() - 17.0, title_y),
@@ -720,7 +747,7 @@ fn session_row(
     };
     let title_width = (rect.right() - x - 68.0).max(0.0);
     let title = fit_title(ui, &summary.title, title_width);
-    let title_color = if selected || hovered {
+    let title_color = if selected || hovered || session_unread {
         t.text
     } else {
         t.text_dim
@@ -750,8 +777,16 @@ fn session_row(
             Rect::from_center_size(egui::pos2(rect.right() - 15.0, title_y), Vec2::splat(13.0));
         crate::ui::paint_activity_indicator(ui, spinner_rect, t.accent);
     } else if !hovered {
+        let time_right = if session_failed || session_unread {
+            let dot_color = if session_failed { t.danger } else { t.accent };
+            ui.painter()
+                .circle_filled(egui::pos2(rect.right() - 12.0, title_y), 3.0, dot_color);
+            rect.right() - 21.0
+        } else {
+            rect.right() - 12.0
+        };
         ui.painter().text(
-            egui::pos2(rect.right() - 12.0, title_y),
+            egui::pos2(time_right, title_y),
             Align2::RIGHT_CENTER,
             humanize_time(summary.updated_at),
             FontId::proportional(theme::TEXT_SMALL),
@@ -798,6 +833,30 @@ fn session_row(
             root: root.to_path_buf(),
             session_id: summary.id.clone(),
         });
+    }
+
+    let mut menu_action = None;
+    response.context_menu(|ui| {
+        let pin_label = if summary.pinned {
+            "取消置顶"
+        } else {
+            "置顶会话"
+        };
+        if ui.button(pin_label).clicked() {
+            menu_action = Some(SidebarAction::TogglePinSession {
+                root: root.to_path_buf(),
+                session_id: summary.id.clone(),
+                pinned: !summary.pinned,
+            });
+            ui.close();
+        }
+        if ui.button("复制会话 ID").clicked() {
+            menu_action = Some(SidebarAction::CopySessionId(summary.id.clone()));
+            ui.close();
+        }
+    });
+    if menu_action.is_some() {
+        return menu_action;
     }
 
     let pointer_over_actions = [delete_zone, rename_zone]
@@ -851,21 +910,43 @@ fn unix_now_secs() -> i64 {
         })
 }
 
-fn bucket_of(timestamp: i64, now: i64) -> u8 {
+fn bucket_of(pinned: bool, timestamp: i64, now: i64) -> u8 {
+    if pinned {
+        return 0;
+    }
     let delta = now.saturating_sub(timestamp);
     if delta < 86_400 {
-        0
-    } else if delta < 172_800 {
         1
-    } else {
+    } else if delta < 172_800 {
         2
+    } else {
+        3
     }
 }
 
 fn bucket_label(bucket: u8) -> &'static str {
     match bucket {
-        0 => "今天",
-        1 => "昨天",
+        0 => "置顶",
+        1 => "今天",
+        2 => "昨天",
         _ => "更早",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bucket_label, bucket_of};
+
+    #[test]
+    fn pinned_sessions_always_group_into_pinned_bucket() {
+        let now = 1_000_000;
+        assert_eq!(bucket_of(true, 1, now), 0);
+        assert_eq!(bucket_label(0), "置顶");
+        assert_eq!(bucket_of(false, now - 60, now), 1);
+        assert_eq!(bucket_label(1), "今天");
+        assert_eq!(bucket_of(false, now - 100_000, now), 2);
+        assert_eq!(bucket_label(2), "昨天");
+        assert_eq!(bucket_of(false, now - 300_000, now), 3);
+        assert_eq!(bucket_label(3), "更早");
     }
 }
