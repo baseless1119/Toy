@@ -1,5 +1,5 @@
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText, Sense, Stroke,
+    self, Align2, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText, Sense, Stroke,
     TextEdit, Vec2,
 };
 use runtime::SessionSummary;
@@ -840,37 +840,7 @@ fn fit_title(ui: &egui::Ui, title: &str, max_width: f32) -> String {
 }
 
 fn fit_text_with_size(ui: &egui::Ui, text: &str, max_width: f32, size: f32) -> String {
-    let font = FontId::proportional(size);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    if galley.size().x <= max_width {
-        return text.to_owned();
-    }
-    let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    if boundaries.is_empty() {
-        return String::new();
-    }
-    let mut lo = 0usize;
-    let mut hi = boundaries.len() - 1;
-    let mut best: Option<String> = None;
-    let mut candidate = String::with_capacity(text.len() + '…'.len_utf8());
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        candidate.clear();
-        candidate.push_str(&text[..boundaries[mid]]);
-        candidate.push('…');
-        let galley = ui
-            .painter()
-            .layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE);
-        if galley.size().x <= max_width {
-            best = Some(candidate.clone());
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    best.unwrap_or_else(|| "…".to_string())
+    crate::ui::fit_text(ui, text, max_width, &FontId::proportional(size))
 }
 
 fn unix_now_secs() -> i64 {
