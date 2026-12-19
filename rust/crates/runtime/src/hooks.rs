@@ -9,13 +9,22 @@ use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
 pub enum HookEvent {
     PreToolUse,
     PostToolUse,
+    UserPromptSubmit,
+    SessionStart,
+    SessionFork,
+    Stop,
 }
 
 impl HookEvent {
-    fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::SessionStart => "SessionStart",
+            Self::SessionFork => "SessionFork",
+            Self::Stop => "Stop",
         }
     }
 }
@@ -90,6 +99,98 @@ impl HookRunner {
             Some(tool_output),
             is_error,
         )
+    }
+
+    /// Runs `UserPromptSubmit` hooks before dispatching a user prompt (exit code 2 denies).
+    #[must_use]
+    pub fn run_user_prompt_submit(&self, prompt: &str) -> HookRunResult {
+        self.run_lifecycle_commands(
+            HookEvent::UserPromptSubmit,
+            self.config.user_prompt_submit(),
+            &json!({ "hook_event_name": HookEvent::UserPromptSubmit.as_str(), "prompt": prompt }),
+            "prompt",
+        )
+    }
+
+    /// Runs `SessionStart` hooks when a session is opened or created.
+    #[must_use]
+    pub fn run_session_start(&self, session_id: &str) -> HookRunResult {
+        self.run_lifecycle_commands(
+            HookEvent::SessionStart,
+            self.config.session_start(),
+            &json!({ "hook_event_name": HookEvent::SessionStart.as_str(), "session_id": session_id }),
+            session_id,
+        )
+    }
+
+    /// Runs `SessionFork` hooks when a session branch is forked.
+    #[must_use]
+    pub fn run_session_fork(&self, parent_id: &str, new_session_id: &str) -> HookRunResult {
+        self.run_lifecycle_commands(
+            HookEvent::SessionFork,
+            self.config.session_fork(),
+            &json!({
+                "hook_event_name": HookEvent::SessionFork.as_str(),
+                "parent_session_id": parent_id,
+                "session_id": new_session_id,
+            }),
+            new_session_id,
+        )
+    }
+
+    /// Runs `Stop` hooks after an agent turn finishes.
+    #[must_use]
+    pub fn run_stop(&self, stop_reason: &str) -> HookRunResult {
+        self.run_lifecycle_commands(
+            HookEvent::Stop,
+            self.config.stop(),
+            &json!({ "hook_event_name": HookEvent::Stop.as_str(), "stop_reason": stop_reason }),
+            stop_reason,
+        )
+    }
+
+    fn run_lifecycle_commands(
+        &self,
+        event: HookEvent,
+        commands: &[String],
+        payload: &serde_json::Value,
+        target: &str,
+    ) -> HookRunResult {
+        if commands.is_empty() {
+            return HookRunResult::allow(Vec::new());
+        }
+        let payload_str = payload.to_string();
+        let mut messages = Vec::new();
+        for command in commands {
+            match self.run_command(
+                command,
+                event,
+                target,
+                &payload_str,
+                None,
+                false,
+                &payload_str,
+            ) {
+                HookCommandOutcome::Allow { message } => {
+                    if let Some(message) = message {
+                        messages.push(message);
+                    }
+                }
+                HookCommandOutcome::Deny { message } => {
+                    messages.push(
+                        message.unwrap_or_else(|| {
+                            format!("{} hook denied `{target}`", event.as_str())
+                        }),
+                    );
+                    return HookRunResult {
+                        denied: true,
+                        messages,
+                    };
+                }
+                HookCommandOutcome::Warn { message } => messages.push(message),
+            }
+        }
+        HookRunResult::allow(messages)
     }
 
     fn run_commands(
@@ -364,6 +465,34 @@ mod tests {
             .messages()
             .iter()
             .any(|message| message.contains("allowing tool execution to continue")));
+    }
+
+    #[test]
+    fn runs_lifecycle_hook_events_and_supports_prompt_deny() {
+        let config = RuntimeHookConfig::default()
+            .with_user_prompt_submit(vec![shell_snippet("printf 'blocked prompt'; exit 2")])
+            .with_session_start(vec![shell_snippet("printf \"start:$HOOK_EVENT\"")])
+            .with_session_fork(vec![shell_snippet(
+                "printf \"fork:$HOOK_EVENT:$HOOK_TOOL_NAME\"",
+            )])
+            .with_stop(vec![shell_snippet(
+                "printf \"stop:$HOOK_EVENT:$HOOK_TOOL_NAME\"",
+            )]);
+        let runner = HookRunner::new(config);
+
+        let prompt_result = runner.run_user_prompt_submit("drop db");
+        assert!(prompt_result.is_denied());
+        assert_eq!(prompt_result.messages(), &["blocked prompt".to_string()]);
+
+        let start = runner.run_session_start("s1");
+        assert!(!start.is_denied());
+        assert_eq!(start.messages(), &["start:SessionStart".to_string()]);
+
+        let fork = runner.run_session_fork("s1", "s2");
+        assert_eq!(fork.messages(), &["fork:SessionFork:s2".to_string()]);
+
+        let stop = runner.run_stop("end_turn");
+        assert_eq!(stop.messages(), &["stop:Stop:end_turn".to_string()]);
     }
 
     #[cfg(windows)]
