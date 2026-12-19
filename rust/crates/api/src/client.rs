@@ -960,9 +960,9 @@ async fn expect_success_with_retry_after(
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     // 上下文窗口耗尽、Codex 本轮等待超时都属于"线程状态已不可信"：
     // 同一请求重试不会成功，必须由调用方压缩历史或重建远端线程。
-    let retryable = is_retryable_status(status)
-        && !is_context_overflow_body(&body)
-        && !is_gateway_turn_timeout(&body);
+    let retryable = crate::classify::is_retryable_status_code(status.as_u16())
+        && !crate::classify::is_context_overflow_message(&body)
+        && !crate::classify::is_gateway_turn_timeout_message(&body);
 
     Err((
         ApiError::Api {
@@ -997,34 +997,6 @@ fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Dura
         }
     }
     None
-}
-
-const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    // 529 是 Anthropic 的 overloaded，和 5xx 一样属于可重试的过载。
-    matches!(
-        status.as_u16(),
-        408 | 409 | 429 | 500 | 502 | 503 | 504 | 529
-    )
-}
-
-/// 上游在"输入超过模型窗口"时返回的错误特征；这类错误必须走压缩兜底。
-fn is_context_overflow_body(body: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "ran out of room in the model's context window",
-        "remote compact task",
-        "prompt is too long",
-        "input is too long",
-        "request_too_large",
-        "context_length_exceeded",
-        "exceeds the maximum number of tokens",
-        "too many tokens",
-    ];
-    MARKERS.iter().any(|marker| body.contains(marker))
-}
-
-/// 网关等待 Codex 本轮完成超时：远端线程可能仍在执行，继续复用该线程会交错写入。
-fn is_gateway_turn_timeout(body: &str) -> bool {
-    body.contains("Timed out waiting for the Codex turn")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1202,41 +1174,43 @@ mod tests {
 
     #[test]
     fn retryable_statuses_are_detected() {
-        assert!(super::is_retryable_status(
-            reqwest::StatusCode::TOO_MANY_REQUESTS
+        assert!(crate::classify::is_retryable_status_code(
+            reqwest::StatusCode::TOO_MANY_REQUESTS.as_u16()
         ));
-        assert!(super::is_retryable_status(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        assert!(crate::classify::is_retryable_status_code(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR.as_u16()
         ));
         // Anthropic 用 529 表示 overloaded。
-        assert!(super::is_retryable_status(
-            reqwest::StatusCode::from_u16(529).expect("529")
-        ));
-        assert!(!super::is_retryable_status(
-            reqwest::StatusCode::UNAUTHORIZED
+        assert!(crate::classify::is_retryable_status_code(529));
+        assert!(!crate::classify::is_retryable_status_code(
+            reqwest::StatusCode::UNAUTHORIZED.as_u16()
         ));
     }
 
     #[test]
     fn context_window_exhaustion_is_terminal_despite_502() {
-        assert!(super::is_context_overflow_body(
+        assert!(crate::classify::is_context_overflow_message(
             "{\"error\":\"Error running remote compact task: Codex ran out of room in the model's context window. Start a new thread.\"}"
         ));
-        assert!(super::is_context_overflow_body(
+        assert!(crate::classify::is_context_overflow_message(
             "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 213245 tokens > 200000 maximum\"}}"
         ));
-        assert!(super::is_context_overflow_body(
+        assert!(crate::classify::is_context_overflow_message(
             "{\"error\":{\"message\":\"context_length_exceeded\"}}"
         ));
-        assert!(!super::is_context_overflow_body("{\"error\":\"busy\"}"));
+        assert!(!crate::classify::is_context_overflow_message(
+            "{\"error\":\"busy\"}"
+        ));
     }
 
     #[test]
     fn codex_turn_timeout_is_terminal_for_thread_continuity() {
-        assert!(super::is_gateway_turn_timeout(
+        assert!(crate::classify::is_gateway_turn_timeout_message(
             "{\"error\":\"Timed out waiting for the Codex turn\"}"
         ));
-        assert!(!super::is_gateway_turn_timeout("{\"error\":\"busy\"}"));
+        assert!(!crate::classify::is_gateway_turn_timeout_message(
+            "{\"error\":\"busy\"}"
+        ));
     }
 
     #[test]

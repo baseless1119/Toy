@@ -42,6 +42,31 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libssl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev fonts-noto-cjk
+      - name: Verify tag matches workspace version
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          PY=python3
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            PY=python
+          fi
+          "$PY" - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
+          workspace_ver = cargo["workspace"]["package"]["version"]
+          tag_ver = os.environ["REF_NAME"].lstrip("vV")
+          if tag_ver != workspace_ver:
+              raise SystemExit(
+                  f"Tag version ({tag_ver}) does not match rust/Cargo.toml workspace.package.version ({workspace_ver}). "
+                  "Bump workspace version before tagging to prevent infinite self-update prompts."
+              )
+          print(f"Verified tag {os.environ['REF_NAME']} matches workspace version {workspace_ver}")
+          PY
       - name: Format & Clippy gate
         run: |
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check

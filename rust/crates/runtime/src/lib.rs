@@ -108,11 +108,11 @@ pub use session::{
     CURRENT_SESSION_VERSION,
 };
 pub use session_store::{
-    create_session, delete_session, fork_session, list_sessions, load_or_migrate_session_tree,
-    load_session, load_session_state, load_session_state_from_path, load_session_tree,
-    new_session_id, save_session, save_session_state, save_session_state_to_path,
-    save_session_title, save_session_tree, session_tree_path, session_tree_path_for, sessions_dir,
-    SessionSummary,
+    create_session, delete_session, extract_session_search_snippet, fork_session, list_sessions,
+    load_or_migrate_session_tree, load_session, load_session_state, load_session_state_from_path,
+    load_session_tree, new_session_id, save_session, save_session_state,
+    save_session_state_to_path, save_session_title, save_session_tree, search_session_contents,
+    session_tree_path, session_tree_path_for, sessions_dir, SessionSummary,
 };
 pub use session_tree::{
     SessionBranchMetadata, SessionContextMessage, SessionEntry, SessionEntryKind, SessionTree,

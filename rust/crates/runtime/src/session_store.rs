@@ -14,6 +14,10 @@ mod trace;
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_SUMMARY_CACHE_ENTRIES: usize = 2048;
+const MAX_SEARCH_CACHE_ENTRIES: usize = 512;
+const MAX_SEARCH_TEXT_BYTES: usize = 128 * 1024;
+const SNIPPET_BEFORE_CHARS: usize = 18;
+const SNIPPET_AFTER_CHARS: usize = 34;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -34,7 +38,15 @@ struct CachedSessionSummary {
     summary: SessionSummary,
 }
 
+#[derive(Debug, Clone)]
+struct CachedSessionSearchText {
+    stamps: SessionStamps,
+    text: String,
+}
+
 static SESSION_SUMMARY_CACHE: LazyLock<RwLock<HashMap<PathBuf, CachedSessionSummary>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+static SESSION_SEARCH_CACHE: LazyLock<RwLock<HashMap<PathBuf, CachedSessionSearchText>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -81,8 +93,20 @@ fn cache_session_summary(linear_path: PathBuf, stamps: SessionStamps, summary: S
     }
 }
 
+fn cache_session_search_text(linear_path: PathBuf, stamps: SessionStamps, text: String) {
+    if let Ok(mut cache) = SESSION_SEARCH_CACHE.write() {
+        if cache.len() >= MAX_SEARCH_CACHE_ENTRIES && !cache.contains_key(&linear_path) {
+            cache.clear();
+        }
+        cache.insert(linear_path, CachedSessionSearchText { stamps, text });
+    }
+}
+
 fn invalidate_summary_cache(linear_path: &Path) {
     if let Ok(mut cache) = SESSION_SUMMARY_CACHE.write() {
+        cache.remove(linear_path);
+    }
+    if let Ok(mut cache) = SESSION_SEARCH_CACHE.write() {
         cache.remove(linear_path);
     }
 }
@@ -102,14 +126,12 @@ pub struct SessionSummary {
     pub fork_index: Option<usize>,
 }
 
-pub fn list_sessions(project_root: &Path) -> Result<Vec<SessionSummary>, SessionError> {
-    let dir = sessions_dir(project_root);
-    let mut summaries = Vec::new();
+fn collect_session_ids(dir: &Path) -> Result<BTreeSet<String>, SessionError> {
     let mut ids = BTreeSet::new();
     if !dir.is_dir() {
-        return Ok(summaries);
+        return Ok(ids);
     }
-    for entry in fs::read_dir(&dir)? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -127,6 +149,118 @@ pub fn list_sessions(project_root: &Path) -> Result<Vec<SessionSummary>, Session
             ids.insert(id.to_owned());
         }
     }
+    Ok(ids)
+}
+
+fn searchable_session_text(session: &Session) -> String {
+    let mut out = String::new();
+    for message in session.archived.iter().chain(session.messages.iter()) {
+        if message.role == crate::session::MessageRole::Tool {
+            continue;
+        }
+        for block in &message.blocks {
+            let crate::session::ContentBlock::Text { text } = block else {
+                continue;
+            };
+            for word in text.split_whitespace() {
+                let extra = usize::from(!out.is_empty()) + word.len();
+                if out.len().saturating_add(extra) > MAX_SEARCH_TEXT_BYTES {
+                    return out;
+                }
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(word);
+            }
+        }
+    }
+    out
+}
+
+fn snippet_from_text(haystack: &str, query_lower: &str) -> Option<String> {
+    if haystack.is_empty() || query_lower.is_empty() {
+        return None;
+    }
+    let lower = haystack.to_lowercase();
+    let (match_byte, _) = lower.match_indices(query_lower).next()?;
+    let match_char = lower[..match_byte].chars().count();
+    let query_chars = query_lower.chars().count();
+    let chars: Vec<char> = haystack.chars().collect();
+    let total = chars.len();
+    let start = match_char.saturating_sub(SNIPPET_BEFORE_CHARS).min(total);
+    let end = match_char
+        .saturating_add(query_chars)
+        .saturating_add(SNIPPET_AFTER_CHARS)
+        .min(total);
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    for ch in &chars[start..end] {
+        snippet.push(*ch);
+    }
+    if end < total {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+/// Extracts a concise single-line snippet from a session's conversation text
+/// (including archived messages) when it matches `query` case-insensitively.
+#[must_use]
+pub fn extract_session_search_snippet(session: &Session, query: &str) -> Option<String> {
+    let query_lower = query.trim().to_lowercase();
+    if query_lower.is_empty() {
+        return None;
+    }
+    let text = searchable_session_text(session);
+    snippet_from_text(&text, &query_lower)
+}
+
+/// Searches persisted session message bodies inside `project_root` using a
+/// stamp-validated bounded cache, returning `session_id -> snippet` hits.
+pub fn search_session_contents(
+    project_root: &Path,
+    query: &str,
+) -> Result<HashMap<String, String>, SessionError> {
+    let query_lower = query.trim().to_lowercase();
+    let mut hits = HashMap::new();
+    if query_lower.is_empty() {
+        return Ok(hits);
+    }
+    let dir = sessions_dir(project_root);
+    let ids = collect_session_ids(&dir)?;
+    for id in ids {
+        let linear_path = dir.join(format!("{id}.json"));
+        let stamps = session_file_stamps(&linear_path);
+        let cached_text = SESSION_SEARCH_CACHE.read().ok().and_then(|cache| {
+            cache
+                .get(&linear_path)
+                .filter(|entry| entry.stamps == stamps)
+                .map(|entry| entry.text.clone())
+        });
+        let text = if let Some(text) = cached_text {
+            text
+        } else {
+            let Ok((session, _)) = load_session_state(project_root, &id) else {
+                invalidate_summary_cache(&linear_path);
+                continue;
+            };
+            let text = searchable_session_text(&session);
+            cache_session_search_text(linear_path, stamps, text.clone());
+            text
+        };
+        if let Some(snippet) = snippet_from_text(&text, &query_lower) {
+            hits.insert(id, snippet);
+        }
+    }
+    Ok(hits)
+}
+
+pub fn list_sessions(project_root: &Path) -> Result<Vec<SessionSummary>, SessionError> {
+    let dir = sessions_dir(project_root);
+    let mut summaries = Vec::new();
+    let ids = collect_session_ids(&dir)?;
     for id in ids {
         let linear_path = dir.join(format!("{id}.json"));
         let stamps = session_file_stamps(&linear_path);
@@ -216,6 +350,9 @@ pub fn save_session_state(
     let session = save_session_state_to_path_with_title(&path, tree, title_override)?;
     let stamps = session_file_stamps(&path);
     let summary = summary_from_session(id.to_owned(), &session);
+    if let Ok(mut cache) = SESSION_SEARCH_CACHE.write() {
+        cache.remove(&path);
+    }
     cache_session_summary(path, stamps, summary);
     Ok(session)
 }
@@ -851,6 +988,74 @@ mod tests {
         delete_session(&root, &id).expect("delete session");
         assert!(list_sessions(&root).expect("empty list").is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_session_contents_matches_body_and_archived_and_skips_tool_outputs() {
+        let root = temp_root();
+        let (id, mut session) = create_session(&root, None).expect("create session");
+        session
+            .archived
+            .push(ConversationMessage::user_text("早期归档讨论 Tokio 调度器"));
+        session
+            .messages
+            .push(ConversationMessage::user_text("普通标题"));
+        session.messages.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "tool-1".to_string(),
+                name: "read_file".to_string(),
+                input: "{}".to_string(),
+            },
+        ]));
+        session.messages.push(ConversationMessage::tool_result(
+            "tool-1",
+            "read_file",
+            "SECRET_TOOL_OUTPUT_ONLY",
+            false,
+        ));
+        session
+            .messages
+            .push(ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: "这里提到了\n  CustomNeedle   关键词，用于正文搜索验证。".to_string(),
+            }]));
+        let mut tree = crate::SessionTree::from_linear_session(&session);
+        super::save_session_state(&root, &id, &mut tree).expect("save session");
+
+        assert!(super::search_session_contents(&root, "")
+            .expect("empty query")
+            .is_empty());
+
+        let ascii = super::search_session_contents(&root, "customneedle").expect("ascii search");
+        let snippet = ascii.get(&id).expect("ascii hit");
+        assert!(snippet.contains("CustomNeedle"));
+        assert!(!snippet.contains('\n'));
+        assert!(!snippet.contains("  "));
+
+        let archived = super::search_session_contents(&root, "tokio").expect("archived search");
+        assert!(archived.get(&id).is_some_and(|s| s.contains("Tokio")));
+
+        let cjk = super::search_session_contents(&root, "正文搜索验证").expect("cjk search");
+        assert!(cjk.get(&id).is_some_and(|s| s.contains("正文搜索验证")));
+
+        assert!(
+            super::search_session_contents(&root, "SECRET_TOOL_OUTPUT_ONLY")
+                .expect("tool output excluded")
+                .is_empty()
+        );
+
+        // Saving updated text immediately invalidates the search cache.
+        tree.append_message(&ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "新增内容 BrandNewPhrase".to_string(),
+        }]));
+        super::save_session_state(&root, &id, &mut tree).expect("save updated");
+        let updated = super::search_session_contents(&root, "brandnewphrase").expect("updated hit");
+        assert!(updated.contains_key(&id));
+
+        delete_session(&root, &id).expect("delete");
+        assert!(super::search_session_contents(&root, "brandnewphrase")
+            .expect("after delete")
+            .is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -121,17 +121,40 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
                             theme::apply(ui.ctx(), next_mode);
                             let _ = app.settings.save();
                         }
-                        ui.label(
-                            RichText::new(
-                                env!("CARGO_PKG_VERSION")
-                                    .split('-')
-                                    .next()
-                                    .unwrap_or_default(),
+                        let update_snap = crate::updater::snapshot();
+                        let update_available = update_snap.updated_binary.is_some()
+                            || update_snap.info.as_ref().is_some_and(|info| info.available);
+                        if update_available {
+                            let badge = egui::Button::new(
+                                RichText::new("有更新")
+                                    .size(theme::TEXT_SMALL)
+                                    .color(t.accent),
                             )
-                            .size(theme::TEXT_SMALL)
-                            .color(t.text_faint),
-                        )
-                        .on_hover_text(env!("CARGO_PKG_VERSION"));
+                            .fill(t.accent_soft)
+                            .stroke(Stroke::new(1.0_f32, t.accent))
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::new(0.0, 20.0));
+                            if ui
+                                .add(badge)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("发现新版本，点击前往「关于」查看或更新")
+                                .clicked()
+                            {
+                                app.open_settings(6);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    env!("CARGO_PKG_VERSION")
+                                        .split('-')
+                                        .next()
+                                        .unwrap_or_default(),
+                                )
+                                .size(theme::TEXT_SMALL)
+                                .color(t.text_faint),
+                            )
+                            .on_hover_text(env!("CARGO_PKG_VERSION"));
+                        }
                     });
                 });
                 divider(ui, &t);
@@ -164,6 +187,8 @@ enum SidebarAction {
         root: std::path::PathBuf,
         has_sessions: bool,
     },
+    RelocateProject(std::path::PathBuf),
+    ForkPendingToCurrent(std::path::PathBuf),
     RemoveProject(std::path::PathBuf),
     SelectSession {
         root: std::path::PathBuf,
@@ -190,6 +215,7 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
         return;
     }
     let query = app.session_filter.trim().to_lowercase();
+    app.refresh_session_body_matches(&query);
     let now = unix_now_secs();
     let mut visible = false;
     let mut pending: Option<SidebarAction> = None;
@@ -198,12 +224,11 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
         let root = &project.root;
         let path = crate::projects::display_path(root);
         let path_matches = query.is_empty() || path.to_lowercase().contains(&query);
-        if !path_matches
-            && !project
-                .sessions
-                .iter()
-                .any(|session| session.title.to_lowercase().contains(&query))
-        {
+        let has_matching_session = project.sessions.iter().any(|session| {
+            session.title.to_lowercase().contains(&query)
+                || app.session_body_snippet(root, &session.id).is_some()
+        });
+        if !path_matches && !has_matching_session {
             continue;
         }
         visible = true;
@@ -237,8 +262,7 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
             let session_action = ui
                 .indent(("project_sessions", root), |ui| {
                     if let Some(error) = &project.error {
-                        ui.label(RichText::new(error).size(theme::TEXT_SMALL).color(t.danger));
-                        None
+                        unavailable_project_hint(app, ui, root, error, t)
                     } else if project.sessions.is_empty() {
                         ui.label(
                             RichText::new("还没有会话，点击 + 新建")
@@ -272,6 +296,56 @@ fn project_tree(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
+fn unavailable_project_hint(
+    app: &ToyApp,
+    ui: &mut egui::Ui,
+    root: &std::path::Path,
+    error: &str,
+    t: &Tokens,
+) -> Option<SidebarAction> {
+    ui.label(RichText::new(error).size(theme::TEXT_SMALL).color(t.danger));
+    if root.is_dir() {
+        return None;
+    }
+    let pending_count = app.session_cache.pending_count_for(root);
+    let can_fork_to_current = pending_count > 0
+        && app
+            .project_root
+            .as_deref()
+            .is_some_and(|current| current != root && current.is_dir());
+    let mut action = None;
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        if mini_recovery_button(ui, "重新定位", t).clicked() {
+            action = Some(SidebarAction::RelocateProject(root.to_path_buf()));
+        }
+        if can_fork_to_current
+            && mini_recovery_button(ui, &format!("移入当前 ({pending_count})"), t).clicked()
+        {
+            action = Some(SidebarAction::ForkPendingToCurrent(root.to_path_buf()));
+        }
+        if mini_recovery_button(ui, "移除", t).clicked() {
+            action = Some(SidebarAction::RemoveProject(root.to_path_buf()));
+        }
+    });
+    action
+}
+
+fn mini_recovery_button(ui: &mut egui::Ui, label: &str, t: &Tokens) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(theme::TEXT_SMALL)
+                .color(t.text_dim),
+        )
+        .fill(t.bg_elevated)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(6)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
 fn apply_sidebar_action(app: &mut ToyApp, action: SidebarAction) {
     match action {
         SidebarAction::OpenProject(root) => {
@@ -285,6 +359,12 @@ fn apply_sidebar_action(app: &mut ToyApp, action: SidebarAction) {
             if app.activate_project(&root) && (already_open || has_sessions) {
                 app.new_session();
             }
+        }
+        SidebarAction::RelocateProject(root) => {
+            app.begin_relocate_project(&root);
+        }
+        SidebarAction::ForkPendingToCurrent(root) => {
+            app.fork_pending_sessions_to_current(&root);
         }
         SidebarAction::RemoveProject(root) => {
             app.pending_remove_project = Some(root);
@@ -500,7 +580,7 @@ fn search_box(app: &mut ToyApp, ui: &mut egui::Ui, t: &Tokens) {
                         .id(egui::Id::new("session_search"))
                         .frame(egui::Frame::NONE)
                         .hint_text(
-                            RichText::new("搜索项目或会话")
+                            RichText::new("搜索项目、标题或正文")
                                 .size(theme::TEXT_SMALL)
                                 .color(t.text_faint),
                         )
@@ -527,7 +607,13 @@ fn session_list(
     let mut matched = false;
     let mut current_bucket = None;
     for summary in summaries {
-        if !filter.is_empty() && !summary.title.to_lowercase().contains(filter) {
+        let title_matches = filter.is_empty() || summary.title.to_lowercase().contains(filter);
+        let snippet = if filter.is_empty() || title_matches {
+            None
+        } else {
+            app.session_body_snippet(root, &summary.id)
+        };
+        if !title_matches && snippet.is_none() {
             continue;
         }
         matched = true;
@@ -545,7 +631,7 @@ fn session_list(
             ui.add_space(3.0);
             current_bucket = Some(bucket);
         }
-        if let Some(action) = session_row(app, ui, root, summary, t) {
+        if let Some(action) = session_row(app, ui, root, summary, snippet, t) {
             return Some(action);
         }
     }
@@ -568,10 +654,12 @@ fn session_row(
     ui: &mut egui::Ui,
     root: &std::path::Path,
     summary: &SessionSummary,
+    snippet: Option<&str>,
     t: &Tokens,
 ) -> Option<SidebarAction> {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let row_height = if snippet.is_some() { 46.0 } else { 32.0 };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::click());
     let selected = app.project_root.as_deref() == Some(root)
         && app.current_id.as_deref() == Some(summary.id.as_str());
     // contains_pointer 不受操作按钮遮挡影响，鼠标移入按钮时悬停状态不会丢失。
@@ -593,11 +681,16 @@ fn session_row(
             .rect_filled(rect, CornerRadius::same(8), t.bg_elevated);
     }
 
+    let title_y = if snippet.is_some() {
+        rect.top() + 15.0
+    } else {
+        rect.center().y
+    };
     let mut x = rect.left() + 13.0;
     if summary.parent_id.is_some() {
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(egui::pos2(x + 5.0, rect.top() + 18.0), Vec2::splat(12.0)),
+            Rect::from_center_size(egui::pos2(x + 5.0, title_y + 1.0), Vec2::splat(12.0)),
             Icon::Branch,
             t.text_faint,
             1.3,
@@ -611,7 +704,7 @@ fn session_row(
         .any(|(path, id)| path == root && id == &summary.id);
     let delete_zone = if hovered && !session_running {
         Some(Rect::from_center_size(
-            egui::pos2(rect.right() - 17.0, rect.center().y),
+            egui::pos2(rect.right() - 17.0, title_y),
             Vec2::splat(24.0),
         ))
     } else {
@@ -619,7 +712,7 @@ fn session_row(
     };
     let rename_zone = if hovered {
         Some(Rect::from_center_size(
-            egui::pos2(rect.right() - 43.0, rect.center().y),
+            egui::pos2(rect.right() - 43.0, title_y),
             Vec2::splat(24.0),
         ))
     } else {
@@ -633,22 +726,32 @@ fn session_row(
         t.text_dim
     };
     ui.painter().text(
-        egui::pos2(x, rect.center().y),
+        egui::pos2(x, title_y),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(theme::TEXT_UI),
         title_color,
     );
 
-    if session_running {
-        let spinner_rect = Rect::from_center_size(
-            egui::pos2(rect.right() - 15.0, rect.top() + 17.0),
-            Vec2::splat(13.0),
+    if let Some(snippet) = snippet {
+        let snippet_width = (rect.right() - x - 12.0).max(0.0);
+        let fitted = fit_text_with_size(ui, snippet, snippet_width, theme::TEXT_SMALL);
+        ui.painter().text(
+            egui::pos2(x, rect.bottom() - 12.0),
+            Align2::LEFT_CENTER,
+            fitted,
+            FontId::proportional(theme::TEXT_SMALL),
+            t.text_faint,
         );
+    }
+
+    if session_running {
+        let spinner_rect =
+            Rect::from_center_size(egui::pos2(rect.right() - 15.0, title_y), Vec2::splat(13.0));
         crate::ui::paint_activity_indicator(ui, spinner_rect, t.accent);
     } else if !hovered {
         ui.painter().text(
-            egui::pos2(rect.right() - 12.0, rect.center().y),
+            egui::pos2(rect.right() - 12.0, title_y),
             Align2::RIGHT_CENTER,
             humanize_time(summary.updated_at),
             FontId::proportional(theme::TEXT_SMALL),
@@ -721,31 +824,41 @@ fn session_row(
     } else {
         None
     };
-    response.on_hover_cursor(CursorIcon::PointingHand);
+    if let Some(snippet) = snippet {
+        response
+            .on_hover_text(snippet)
+            .on_hover_cursor(CursorIcon::PointingHand);
+    } else {
+        response.on_hover_cursor(CursorIcon::PointingHand);
+    }
     ui.add_space(2.0);
     action
 }
 
 fn fit_title(ui: &egui::Ui, title: &str, max_width: f32) -> String {
-    let font = FontId::proportional(theme::TEXT_UI);
+    fit_text_with_size(ui, title, max_width, theme::TEXT_UI)
+}
+
+fn fit_text_with_size(ui: &egui::Ui, text: &str, max_width: f32, size: f32) -> String {
+    let font = FontId::proportional(size);
     let galley = ui
         .painter()
-        .layout_no_wrap(title.to_owned(), font.clone(), Color32::WHITE);
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
     if galley.size().x <= max_width {
-        return title.to_owned();
+        return text.to_owned();
     }
-    let boundaries: Vec<usize> = title.char_indices().map(|(index, _)| index).collect();
+    let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
     if boundaries.is_empty() {
         return String::new();
     }
     let mut lo = 0usize;
     let mut hi = boundaries.len() - 1;
     let mut best: Option<String> = None;
-    let mut candidate = String::with_capacity(title.len() + '…'.len_utf8());
+    let mut candidate = String::with_capacity(text.len() + '…'.len_utf8());
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         candidate.clear();
-        candidate.push_str(&title[..boundaries[mid]]);
+        candidate.push_str(&text[..boundaries[mid]]);
         candidate.push('…');
         let galley = ui
             .painter()

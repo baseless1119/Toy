@@ -6,6 +6,10 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::{fit_text, icon_button};
 
 pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
+    crate::updater::start_silent_check_if_needed(
+        ui.ctx().clone(),
+        crate::updater::UpdaterNetConfig::from_settings(&app.settings),
+    );
     let t = theme::tokens(app.settings.theme);
     egui::Panel::top("topbar")
         .frame(egui::Frame::new().fill(t.bg_app).inner_margin(Margin {

@@ -1697,6 +1697,9 @@ fn tool_call_fingerprint(tool_name: &str, input: &str) -> u64 {
 
 fn is_context_overflow_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
+    if lower.contains("too many tokens, please wait") || lower.contains("throttling") {
+        return false;
+    }
     [
         "context_length_exceeded",
         "context length exceeded",

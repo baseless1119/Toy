@@ -79,6 +79,65 @@ impl SessionCache {
         self.pending.remove(&(root.to_owned(), id.to_owned()));
     }
 
+    pub(crate) fn pending_count_for(&self, root: &Path) -> usize {
+        self.pending
+            .keys()
+            .filter(|(pending_root, _)| pending_root == root)
+            .count()
+    }
+
+    /// Exports unsaved in-memory sessions from `from_root` into `to_root` under new IDs.
+    /// Entries are cleared from `from_root` only after saving to `to_root` succeeds.
+    pub(crate) fn fork_pending_to_project(
+        &mut self,
+        from_root: &Path,
+        to_root: &Path,
+    ) -> Result<usize, SessionError> {
+        if from_root == to_root {
+            return Ok(0);
+        }
+        let mut keys: Vec<_> = self
+            .pending
+            .keys()
+            .filter(|(pending_root, _)| pending_root == from_root)
+            .cloned()
+            .collect();
+        keys.sort_by(|left, right| left.1.cmp(&right.1));
+        let mut migrated = 0;
+        for key in keys {
+            let Some(mut candidate) = self.pending.get(&key).cloned() else {
+                continue;
+            };
+            let new_id = runtime::new_session_id();
+            runtime::save_session_state(to_root, &new_id, &mut candidate)?;
+            self.pending.remove(&key);
+            migrated += 1;
+        }
+        Ok(migrated)
+    }
+
+    pub(crate) fn search_contents(&self, root: &Path, query: &str) -> HashMap<String, String> {
+        let query_lower = query.trim().to_lowercase();
+        if query_lower.is_empty() {
+            return HashMap::new();
+        }
+        let mut hits = runtime::search_session_contents(root, &query_lower).unwrap_or_default();
+        for ((pending_root, id), tree) in &self.pending {
+            if pending_root != root {
+                continue;
+            }
+            hits.remove(id);
+            if let Ok(session) = tree.restore_session() {
+                if let Some(snippet) =
+                    runtime::extract_session_search_snippet(&session, &query_lower)
+                {
+                    hits.insert(id.clone(), snippet);
+                }
+            }
+        }
+        hits
+    }
+
     pub(crate) fn retry_pending(&mut self) -> Result<(), String> {
         let pending = self.pending.clone();
         let mut errors = Vec::new();
@@ -93,5 +152,55 @@ impl SessionCache {
         } else {
             Err(errors.join("\n"))
         }
+    }
+}
+
+/// Cached sidebar body-search hits so typing or idle frames do not re-scan session files.
+#[derive(Default)]
+pub(crate) struct SessionSearchCache {
+    query: String,
+    signature: u64,
+    hits: HashMap<(PathBuf, String), String>,
+}
+
+impl SessionSearchCache {
+    pub(crate) fn refresh(
+        &mut self,
+        query: &str,
+        signature: u64,
+        projects: &[crate::projects::ProjectWorkspace],
+        session_cache: &SessionCache,
+    ) {
+        let normalized = query.trim().to_lowercase();
+        if normalized.is_empty() {
+            self.query.clear();
+            self.signature = signature;
+            self.hits.clear();
+            return;
+        }
+        if self.query == normalized && self.signature == signature {
+            return;
+        }
+        self.query.clone_from(&normalized);
+        self.signature = signature;
+        self.hits.clear();
+        for project in projects {
+            if !project.root.is_dir() && session_cache.pending_count_for(&project.root) == 0 {
+                continue;
+            }
+            for (id, snippet) in session_cache.search_contents(&project.root, &normalized) {
+                self.hits.insert((project.root.clone(), id), snippet);
+            }
+        }
+    }
+
+    pub(crate) fn snippet(&self, root: &Path, session_id: &str) -> Option<&str> {
+        self.hits
+            .get(&(root.to_owned(), session_id.to_owned()))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.query.clear();
     }
 }
