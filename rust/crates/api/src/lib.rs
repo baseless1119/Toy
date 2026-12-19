@@ -19,6 +19,6 @@ pub use types::{
     CacheControl, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
     ContentBlockStopEvent, InputContentBlock, InputMessage, MessageDelta, MessageDeltaEvent,
     MessageRequest, MessageResponse, MessageStartEvent, MessageStopEvent, OutputContentBlock,
-    StreamEvent, SystemPrompt, SystemPromptBlock, ToolChoice, ToolDefinition,
+    StreamEvent, SystemPrompt, SystemPromptBlock, ThinkingEffort, ToolChoice, ToolDefinition,
     ToolResultContentBlock, Usage,
 };

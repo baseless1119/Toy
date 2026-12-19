@@ -309,3 +309,99 @@ pub enum StreamEvent {
     ContentBlockStop(ContentBlockStopEvent),
     MessageStop(MessageStopEvent),
 }
+
+/// Reasoning / thinking effort levels inspired by Pi 1.10 and Claude Code `xhigh`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ThinkingEffort {
+    pub const ALL: [Self; 5] = [Self::Off, Self::Low, Self::Medium, Self::High, Self::XHigh];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    /// Suggested Anthropic thinking token budget (`0` when disabled).
+    #[must_use]
+    pub const fn default_budget_tokens(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 2_048,
+            Self::Medium => 8_192,
+            Self::High => 16_384,
+            Self::XHigh => 32_768,
+        }
+    }
+}
+
+impl std::fmt::Display for ThinkingEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThinkingEffort {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Ok(Self::Off),
+            "low" | "minimal" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" | "x-high" | "max" => Ok(Self::XHigh),
+            other => Err(format!("unsupported thinking effort: {other}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThinkingEffort;
+    use std::str::FromStr;
+
+    #[test]
+    fn thinking_effort_round_trips_serde_and_parses_aliases() {
+        for effort in ThinkingEffort::ALL {
+            let json = serde_json::to_string(&effort).expect("serialize");
+            assert_eq!(json, format!("\"{}\"", effort.as_str()));
+            let decoded: ThinkingEffort = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(decoded, effort);
+            assert_eq!(
+                ThinkingEffort::from_str(&effort.to_string()).unwrap(),
+                effort
+            );
+        }
+        assert_eq!(
+            ThinkingEffort::from_str("X-HIGH").unwrap(),
+            ThinkingEffort::XHigh
+        );
+        assert_eq!(
+            ThinkingEffort::from_str("none").unwrap(),
+            ThinkingEffort::Off
+        );
+        assert!(ThinkingEffort::from_str("extreme").is_err());
+        assert_eq!(ThinkingEffort::Off.default_budget_tokens(), 0);
+        assert!(
+            ThinkingEffort::XHigh.default_budget_tokens()
+                > ThinkingEffort::High.default_budget_tokens()
+        );
+    }
+}
