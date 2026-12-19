@@ -695,6 +695,7 @@ enum PaletteAction {
     ToggleSendKey,
     ToggleSidebar,
     CopyConversation,
+    CopyStatusReport,
     ClearInput,
     Regenerate,
     Stop,
@@ -773,6 +774,11 @@ fn palette_commands(app: &ToyApp) -> Vec<PaletteCommand> {
             label: "复制整段对话",
             hint: "",
             action: PaletteAction::CopyConversation,
+        },
+        PaletteCommand {
+            label: "复制会话状态与用量报告",
+            hint: "/status",
+            action: PaletteAction::CopyStatusReport,
         },
     ]);
     if !app.input.is_empty() {
@@ -986,6 +992,11 @@ fn run_palette_action(app: &mut ToyApp, ctx: &egui::Context, action: PaletteActi
                 ctx.copy_text(text);
                 app.status = "已复制整段对话".to_string();
             }
+        }
+        PaletteAction::CopyStatusReport => {
+            let report = app.session_status_report();
+            ctx.copy_text(report);
+            app.status = "已复制会话状态与用量报告".to_string();
         }
         PaletteAction::ClearInput => {
             app.input.clear();

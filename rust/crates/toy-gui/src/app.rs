@@ -1806,6 +1806,35 @@ impl ToyApp {
         output.trim_end().to_string()
     }
 
+    /// Formats a copyable session status report inspired by Codex CLI `/status`.
+    pub(crate) fn session_status_report(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(root) = &self.project_root {
+            lines.push(format!("Project: {}", crate::projects::display_path(root)));
+        }
+        if let Some(id) = &self.current_id {
+            lines.push(format!("Session ID: {id}"));
+        }
+        let model = self.selected_settings().model;
+        if !model.trim().is_empty() {
+            lines.push(format!("Model: {model}"));
+        }
+        lines.push(format!("Permission mode: {:?}", self.permission_mode));
+        lines.push(format!("Checkpoints: {}", self.checkpoint_count));
+        if let Some(session) = &self.session {
+            lines.push(format!("Title: {}", session.title()));
+            lines.push(format!("Pinned: {}", session.meta.pinned));
+            lines.push(
+                session
+                    .stats()
+                    .format_status_report((!model.trim().is_empty()).then_some(model.as_str())),
+            );
+        } else {
+            lines.push("Session: (none loaded)".to_string());
+        }
+        lines.join("\n")
+    }
+
     pub(crate) fn delete_message(&mut self, source_index: usize) {
         if self.running {
             self.set_error("生成中，无法删除消息");

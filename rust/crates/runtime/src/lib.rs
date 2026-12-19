@@ -107,7 +107,7 @@ pub use resources::{
 };
 pub use session::{
     ContentBlock, ConversationMessage, MessageRole, Session, SessionError, SessionMeta,
-    CURRENT_SESSION_VERSION,
+    SessionStats, CURRENT_SESSION_VERSION,
 };
 pub use session_store::{
     create_session, delete_session, extract_session_search_snippet, fork_session, list_sessions,

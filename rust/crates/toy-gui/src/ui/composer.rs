@@ -49,6 +49,10 @@ const SLASH_COMMANDS: &[SlashItem] = &[
         description: "复制整段对话",
     },
     SlashItem {
+        command: "/status",
+        description: "复制会话状态与用量报告",
+    },
+    SlashItem {
         command: "/clear",
         description: "清空当前输入框",
     },
@@ -129,6 +133,11 @@ fn run_slash_command(app: &mut ToyApp, ctx: &egui::Context, command: &str) {
                 ctx.copy_text(text);
                 app.status = "已复制整段对话".to_string();
             }
+        }
+        "/status" => {
+            let report = app.session_status_report();
+            ctx.copy_text(report);
+            app.status = "已复制会话状态与用量报告".to_string();
         }
         "/clear" => {
             app.status = "已清空输入框".to_string();
