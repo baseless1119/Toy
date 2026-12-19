@@ -118,7 +118,8 @@ pub use session_tree::{
     SessionBranchMetadata, SessionContextMessage, SessionEntry, SessionEntryKind, SessionTree,
 };
 pub use usage::{
-    format_usd, pricing_for_model, ModelPricing, TokenUsage, UsageCostEstimate, UsageTracker,
+    format_usd, pricing_for_model, ExternalUsageRecord, ModelPricing, TokenUsage,
+    UsageCostEstimate, UsageTracker,
 };
 
 #[cfg(test)]

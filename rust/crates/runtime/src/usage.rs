@@ -95,6 +95,20 @@ impl TokenUsage {
     }
 
     #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+            cache_creation_input_tokens: self
+                .cache_creation_input_tokens
+                .saturating_add(other.cache_creation_input_tokens),
+            cache_read_input_tokens: self
+                .cache_read_input_tokens
+                .saturating_add(other.cache_read_input_tokens),
+        }
+    }
+
+    #[must_use]
     pub fn estimate_cost_usd(self) -> UsageCostEstimate {
         self.estimate_cost_usd_with_pricing(ModelPricing::default_sonnet_tier())
     }
@@ -168,10 +182,21 @@ pub fn format_usd(amount: f64) -> String {
     format!("${amount:.4}")
 }
 
+/// Non-message model usage (e.g., subagents, background compaction, retries),
+/// inspired by Pi 1.8's `pi.appendUsage()` ledger design.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalUsageRecord {
+    pub source: String,
+    pub model: Option<String>,
+    pub usage: TokenUsage,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageTracker {
     latest_turn: TokenUsage,
     cumulative: TokenUsage,
+    external_cumulative: TokenUsage,
+    external_records: Vec<ExternalUsageRecord>,
     turns: u32,
 }
 
@@ -196,11 +221,23 @@ impl UsageTracker {
 
     pub fn record(&mut self, usage: TokenUsage) {
         self.latest_turn = usage;
-        self.cumulative.input_tokens += usage.input_tokens;
-        self.cumulative.output_tokens += usage.output_tokens;
-        self.cumulative.cache_creation_input_tokens += usage.cache_creation_input_tokens;
-        self.cumulative.cache_read_input_tokens += usage.cache_read_input_tokens;
-        self.turns += 1;
+        self.cumulative = self.cumulative.saturating_add(usage);
+        self.turns = self.turns.saturating_add(1);
+    }
+
+    /// Records auxiliary model usage that is not attached to a conversation message.
+    pub fn record_external(
+        &mut self,
+        source: impl Into<String>,
+        model: Option<String>,
+        usage: TokenUsage,
+    ) {
+        self.external_cumulative = self.external_cumulative.saturating_add(usage);
+        self.external_records.push(ExternalUsageRecord {
+            source: source.into(),
+            model,
+            usage,
+        });
     }
 
     #[must_use]
@@ -211,6 +248,21 @@ impl UsageTracker {
     #[must_use]
     pub fn cumulative_usage(&self) -> TokenUsage {
         self.cumulative
+    }
+
+    #[must_use]
+    pub fn external_usage(&self) -> TokenUsage {
+        self.external_cumulative
+    }
+
+    #[must_use]
+    pub fn external_records(&self) -> &[ExternalUsageRecord] {
+        &self.external_records
+    }
+
+    #[must_use]
+    pub fn total_usage(&self) -> TokenUsage {
+        self.cumulative.saturating_add(self.external_cumulative)
     }
 
     #[must_use]
@@ -319,5 +371,32 @@ mod tests {
         let tracker = UsageTracker::from_session(&session);
         assert_eq!(tracker.turns(), 1);
         assert_eq!(tracker.cumulative_usage().total_tokens(), 8);
+    }
+
+    #[test]
+    fn tracks_external_usage_separately_and_in_total() {
+        let mut tracker = UsageTracker::new();
+        tracker.record(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 50,
+        });
+        tracker.record_external(
+            "subagent:explore",
+            Some("claude-haiku-4-5".into()),
+            TokenUsage {
+                input_tokens: 40,
+                output_tokens: 10,
+                cache_creation_input_tokens: 5,
+                cache_read_input_tokens: 0,
+            },
+        );
+        assert_eq!(tracker.turns(), 1);
+        assert_eq!(tracker.cumulative_usage().total_tokens(), 170);
+        assert_eq!(tracker.external_usage().total_tokens(), 55);
+        assert_eq!(tracker.total_usage().total_tokens(), 225);
+        assert_eq!(tracker.external_records().len(), 1);
+        assert_eq!(tracker.external_records()[0].source, "subagent:explore");
     }
 }
