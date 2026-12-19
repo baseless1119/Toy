@@ -809,6 +809,102 @@ fn normalize_path_allow_missing_in(cwd: &Path, path: &str) -> PathBuf {
     candidate
 }
 
+/// Resolves `raw_path` relative to `root` and rejects path traversal (`..`),
+/// external absolute paths, and symlinks pointing outside `root`.
+/// For files that do not exist yet, the deepest existing ancestor is
+/// canonicalized so a symlinked parent cannot bypass the boundary check.
+pub fn resolve_within_root(root: &Path, raw_path: &str) -> io::Result<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must not be empty",
+        ));
+    }
+    let canonical_root = root.canonicalize()?;
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        canonical_root.join(trimmed)
+    };
+    let lexical = normalize_lexical_components(&candidate);
+    if !path_within_root(&lexical, &canonical_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path escapes project root: {trimmed}"),
+        ));
+    }
+
+    if let Ok(canonical_target) = candidate.canonicalize() {
+        if !path_within_root(&canonical_target, &canonical_root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path symlink escapes project root: {trimmed}"),
+            ));
+        }
+        return Ok(canonical_target);
+    }
+
+    // Target does not exist yet: canonicalize the deepest existing ancestor
+    // and re-append the remaining non-existent tail components.
+    let mut existing = lexical.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !path_within_root(&resolved, &canonical_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path ancestor symlink escapes project root: {trimmed}"),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn normalize_lexical_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_within_root(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let cand_s = candidate.to_string_lossy().to_ascii_lowercase();
+        let root_s = root.to_string_lossy().to_ascii_lowercase();
+        cand_s == root_s
+            || cand_s
+                .strip_prefix(&root_s)
+                .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1044,5 +1140,64 @@ mod tests {
         assert_eq!(full.file.total_lines, 3);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_within_root_blocks_traversal_and_symlink_escapes() {
+        let base = temp_path("root-guard");
+        let root = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_file = root.join("src").join("lib.rs");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&inside_file, "ok").unwrap();
+        fs::write(&outside_file, "secret").unwrap();
+
+        let canonical_root = root.canonicalize().unwrap();
+        assert_eq!(
+            super::resolve_within_root(&root, "src/lib.rs").unwrap(),
+            canonical_root.join("src").join("lib.rs")
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, "src/new/nested.rs").unwrap(),
+            canonical_root.join("src").join("new").join("nested.rs")
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, "../outside/secret.txt")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, outside_file.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, "   ").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        {
+            let link = root.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(
+                super::resolve_within_root(&root, "escape_link/secret.txt")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                super::resolve_within_root(&root, "escape_link/future.txt")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+
+        let _ = fs::remove_dir_all(base);
     }
 }

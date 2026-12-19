@@ -58,9 +58,9 @@ pub use extension_execution::{
 pub use extensions::{ExtensionRegistry, ExtensionSpec};
 pub use file_ops::{
     edit_file, edit_file_in, glob_search, glob_search_in, grep_search, grep_search_in, read_file,
-    read_file_in, read_file_in_bounded, write_file, write_file_in, EditFileOutput,
-    GlobSearchOutput, GrepSearchInput, GrepSearchOutput, ReadFileOutput, StructuredPatchHunk,
-    TextFilePayload, WriteFileOutput,
+    read_file_in, read_file_in_bounded, resolve_within_root, write_file, write_file_in,
+    EditFileOutput, GlobSearchOutput, GrepSearchInput, GrepSearchOutput, ReadFileOutput,
+    StructuredPatchHunk, TextFilePayload, WriteFileOutput,
 };
 pub use hooks::{HookEvent, HookRunResult, HookRunner};
 pub use jsonl::serve_jsonl;
