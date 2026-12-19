@@ -168,6 +168,50 @@ fn map_finish_reason(reason: &str) -> String {
     }
 }
 
+fn parse_openai_usage(usage_value: Option<&Value>) -> Usage {
+    let prompt_tokens = usage_value
+        .and_then(|usage| usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .map_or(0, |tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
+    let cached_tokens = usage_value
+        .and_then(|usage| usage.pointer("/prompt_tokens_details/cached_tokens"))
+        .and_then(Value::as_u64)
+        .map_or(0, |tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
+        .min(prompt_tokens);
+    let output_tokens = usage_value
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .map_or(0, |tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
+    Usage {
+        input_tokens: prompt_tokens.saturating_sub(cached_tokens),
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: cached_tokens,
+        output_tokens,
+    }
+}
+
+fn extract_inline_stream_error(value: &Value, raw: &str) -> Option<ApiError> {
+    let error = value.get("error").filter(|error| !error.is_null())?;
+    let (error_type, message) = match error {
+        Value::Object(map) => (
+            map.get("type").and_then(Value::as_str).map(str::to_string),
+            map.get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| error.to_string(), str::to_string),
+        ),
+        Value::String(text) => (None, text.clone()),
+        other => (None, other.to_string()),
+    };
+    let retryable = crate::classify::is_transient_error_message(&message);
+    Some(ApiError::Api {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        error_type,
+        message: Some(message),
+        body: raw.to_string(),
+        retryable,
+    })
+}
+
 /// 把 `OpenAI` 的非流式响应转换为 Anthropic 的 [`MessageResponse`]。
 #[must_use]
 pub fn response_from_openai(value: &Value) -> MessageResponse {
@@ -226,19 +270,7 @@ pub fn response_from_openai(value: &Value) -> MessageResponse {
         .and_then(|choice| choice.get("finish_reason"))
         .and_then(Value::as_str)
         .map(map_finish_reason);
-    let usage_value = value.get("usage");
-    let usage = Usage {
-        input_tokens: usage_value
-            .and_then(|usage| usage.get("prompt_tokens"))
-            .and_then(Value::as_u64)
-            .map_or(0, |tokens| u32::try_from(tokens).unwrap_or(u32::MAX)),
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 0,
-        output_tokens: usage_value
-            .and_then(|usage| usage.get("completion_tokens"))
-            .and_then(Value::as_u64)
-            .map_or(0, |tokens| u32::try_from(tokens).unwrap_or(u32::MAX)),
-    };
+    let usage = parse_openai_usage(value.get("usage"));
 
     MessageResponse {
         id,
@@ -263,6 +295,7 @@ pub struct OpenAiStreamTranslator {
     stop_reason: Option<String>,
     saw_tool: bool,
     input_tokens: u32,
+    cache_read_input_tokens: u32,
     output_tokens: u32,
     finished: bool,
 }
@@ -279,15 +312,16 @@ impl OpenAiStreamTranslator {
         }
 
         let value: Value = serde_json::from_str(data)?;
+        if let Some(err) = extract_inline_stream_error(&value, data) {
+            return Err(err);
+        }
         let mut events = Vec::new();
 
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-            if let Some(tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                self.input_tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
-            }
-            if let Some(tokens) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                self.output_tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
-            }
+            let parsed = parse_openai_usage(Some(usage));
+            self.input_tokens = parsed.input_tokens;
+            self.cache_read_input_tokens = parsed.cache_read_input_tokens;
+            self.output_tokens = parsed.output_tokens;
         }
 
         if let Some(choice) = value
@@ -398,7 +432,7 @@ impl OpenAiStreamTranslator {
             usage: Usage {
                 input_tokens: self.input_tokens,
                 cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
+                cache_read_input_tokens: self.cache_read_input_tokens,
                 output_tokens: self.output_tokens,
             },
         }));
@@ -621,6 +655,45 @@ mod tests {
                 if delta.delta.stop_reason.as_deref() == Some("end_turn")
                     && delta.usage.input_tokens == 42
                     && delta.usage.output_tokens == 7
+        )));
+    }
+
+    #[test]
+    fn maps_cached_prompt_tokens_and_rejects_inline_sse_errors() {
+        let non_stream = response_from_openai(&json!({
+            "id": "chatcmpl-1",
+            "model": "gpt-6.2-sol",
+            "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": { "cached_tokens": 60 }
+            }
+        }));
+        assert_eq!(non_stream.usage.input_tokens, 40);
+        assert_eq!(non_stream.usage.cache_read_input_tokens, 60);
+        assert_eq!(non_stream.usage.output_tokens, 20);
+
+        let mut translator = OpenAiStreamTranslator::default();
+        let err = translator
+            .push(r#"{"error":{"type":"overloaded_error","message":"upstream overloaded"}}"#)
+            .expect_err("inline error must fail");
+        assert!(err.is_retryable());
+        assert!(err.to_string().contains("upstream overloaded"));
+
+        let mut stream = OpenAiStreamTranslator::default();
+        let _ = stream
+            .push(
+                r#"{"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":15,"prompt_tokens_details":{"cached_tokens":150}}}"#,
+            )
+            .expect("cached usage chunk");
+        let events = stream.push("[DONE]").expect("done");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::MessageDelta(delta)
+                if delta.usage.input_tokens == 50
+                    && delta.usage.cache_read_input_tokens == 150
+                    && delta.usage.output_tokens == 15
         )));
     }
 }
