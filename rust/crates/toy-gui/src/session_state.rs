@@ -44,11 +44,19 @@ impl SessionCache {
                         .unwrap_or_default(),
                     parent_id: session.meta.parent_id,
                     fork_index: session.meta.fork_index,
+                    pinned: session.meta.pinned,
+                    tags: session.meta.tags,
                 },
             );
         }
         let mut summaries: Vec<_> = summaries.into_values().collect();
-        summaries.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
+        summaries.sort_by(|a, b| {
+            (!a.pinned, std::cmp::Reverse(a.updated_at), &a.id).cmp(&(
+                !b.pinned,
+                std::cmp::Reverse(b.updated_at),
+                &b.id,
+            ))
+        });
         Ok(summaries)
     }
 

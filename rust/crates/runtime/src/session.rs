@@ -49,6 +49,8 @@ pub struct SessionMeta {
     pub updated_at: Option<i64>,
     pub parent_id: Option<String>,
     pub fork_index: Option<usize>,
+    pub pinned: bool,
+    pub tags: Vec<String>,
 }
 
 impl SessionMeta {
@@ -76,6 +78,15 @@ impl SessionMeta {
                 JsonValue::Number(i64::try_from(fork_index).unwrap_or(i64::MAX)),
             );
         }
+        if self.pinned {
+            object.insert("pinned".to_string(), JsonValue::Bool(true));
+        }
+        if !self.tags.is_empty() {
+            object.insert(
+                "tags".to_string(),
+                JsonValue::Array(self.tags.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
         JsonValue::Object(object)
     }
 
@@ -83,6 +94,16 @@ impl SessionMeta {
         let object = value
             .as_object()
             .ok_or_else(|| SessionError::Format("meta must be an object".to_string()))?;
+        let tags = object
+            .get("tags")
+            .and_then(JsonValue::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
         Ok(Self {
             title: object
                 .get("title")
@@ -98,6 +119,11 @@ impl SessionMeta {
                 .get("fork_index")
                 .and_then(JsonValue::as_i64)
                 .and_then(|value| usize::try_from(value).ok()),
+            pinned: object
+                .get("pinned")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            tags,
         })
     }
 }
@@ -813,5 +839,22 @@ mod tests {
                 text: "new memory".to_string()
             }
         );
+    }
+
+    #[test]
+    fn pinned_and_tags_omit_defaults_and_round_trip() {
+        let plain = Session::new();
+        let plain_json = plain.to_json().render();
+        assert!(!plain_json.contains("\"pinned\""));
+        assert!(!plain_json.contains("\"tags\""));
+
+        let mut tagged = Session::new();
+        tagged.meta.pinned = true;
+        tagged.meta.tags = vec!["rust".to_string(), "urgent".to_string()];
+        let rendered = tagged.to_json().render();
+        let parsed = crate::json::JsonValue::parse(&rendered).expect("parse");
+        let restored = Session::from_json(&parsed).expect("restore");
+        assert!(restored.meta.pinned);
+        assert_eq!(restored.meta.tags, vec!["rust", "urgent"]);
     }
 }
