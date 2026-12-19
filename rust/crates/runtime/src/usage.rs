@@ -51,24 +51,87 @@ impl UsageCostEstimate {
     }
 }
 
+const fn pricing(input: f64, output: f64, cache_write: f64, cache_read: f64) -> ModelPricing {
+    ModelPricing {
+        input_cost_per_million: input,
+        output_cost_per_million: output,
+        cache_creation_cost_per_million: cache_write,
+        cache_read_cost_per_million: cache_read,
+    }
+}
+
+/// Returns published per-1M-token USD pricing for known models (updated Dec 2026).
+/// Unknown models return `None` so callers can mark costs as `pricing=estimated-default`.
 #[must_use]
 pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     let normalized = model.to_ascii_lowercase();
+    // Late-2026 Anthropic published rates (checked before generic family fallbacks).
+    if normalized.contains("claude-opus-5-5") {
+        return Some(pricing(4.0, 20.0, 5.0, 0.4));
+    }
+    if normalized.contains("claude-opus-4-7") {
+        return Some(pricing(5.0, 25.0, 6.25, 0.5));
+    }
+    if normalized.contains("claude-sonnet-5-5") {
+        return Some(pricing(2.0, 10.0, 2.5, 0.2));
+    }
+    if normalized.contains("claude-haiku-5-5") {
+        return Some(pricing(0.1, 0.5, 0.125, 0.01));
+    }
+    // Late-2026 OpenAI GPT-5 / GPT-6 series.
+    if normalized.contains("gpt-6") && normalized.contains("astra") {
+        return Some(pricing(10.0, 50.0, 10.0, 1.0));
+    }
+    if normalized.contains("gpt-6.1-terra") || normalized.contains("gpt-6-1-terra") {
+        return Some(pricing(1.0, 5.0, 1.0, 0.1));
+    }
+    if normalized.contains("gpt-6") && normalized.contains("sol") {
+        return Some(pricing(2.0, 10.0, 2.0, 0.2));
+    }
+    if normalized.contains("gpt-5.4-pro") || normalized.contains("gpt-5.5-pro") {
+        return Some(pricing(30.0, 180.0, 30.0, 3.0));
+    }
+    if normalized.contains("gpt-5.5") || normalized.contains("gpt-5.6-sol") {
+        return Some(pricing(5.0, 30.0, 5.0, 0.5));
+    }
+    if normalized.contains("gpt-5.4") {
+        return Some(pricing(2.5, 15.0, 2.5, 0.25));
+    }
+    if normalized.contains("gpt-5-nano") || normalized.contains("gpt-5.4-nano") {
+        return Some(pricing(0.05, 0.4, 0.05, 0.005));
+    }
+    // DeepSeek V4 Flash standard rate.
+    if normalized.contains("deepseek-flash") || normalized.contains("deepseek-v4.1-flash") {
+        return Some(pricing(0.15, 0.6, 0.15, 0.015));
+    }
+    // Google Gemini 2.5 / 3.x / 4.x published Developer API rates (<= 200K tier).
+    if normalized.contains("gemini-4-carbon") || normalized.contains("gemini-4-argon") {
+        return Some(pricing(4.0, 20.0, 4.0, 0.4));
+    }
+    if normalized.contains("gemini-4-neon") {
+        return Some(pricing(3.0, 15.0, 3.0, 0.3));
+    }
+    if normalized.contains("gemini-4-hydrogen") {
+        return Some(pricing(1.5, 7.5, 1.5, 0.15));
+    }
+    if normalized.contains("gemini-3.8-flash") || normalized.contains("gemini-3.6-flash") {
+        return Some(pricing(0.75, 3.75, 0.75, 0.075));
+    }
+    if normalized.contains("gemini-3.1-pro") {
+        return Some(pricing(2.0, 12.0, 2.0, 0.2));
+    }
+    if normalized.contains("gemini-2.5-flash-lite") {
+        return Some(pricing(0.1, 0.4, 0.1, 0.01));
+    }
+    if normalized.contains("gemini-2.5-pro") {
+        return Some(pricing(1.25, 10.0, 1.25, 0.125));
+    }
+    // Existing legacy Claude family fallbacks preserved for backwards compatibility.
     if normalized.contains("haiku") {
-        return Some(ModelPricing {
-            input_cost_per_million: 1.0,
-            output_cost_per_million: 5.0,
-            cache_creation_cost_per_million: 1.25,
-            cache_read_cost_per_million: 0.1,
-        });
+        return Some(pricing(1.0, 5.0, 1.25, 0.1));
     }
     if normalized.contains("opus") {
-        return Some(ModelPricing {
-            input_cost_per_million: 15.0,
-            output_cost_per_million: 75.0,
-            cache_creation_cost_per_million: 18.75,
-            cache_read_cost_per_million: 1.5,
-        });
+        return Some(pricing(15.0, 75.0, 18.75, 1.5));
     }
     if normalized.contains("sonnet") {
         return Some(ModelPricing::default_sonnet_tier());
@@ -520,5 +583,36 @@ mod tests {
         assert!(lines[0].contains("Cache hit: 60.0%"));
         assert!(lines[0].contains("pricing=estimated-default"));
         assert!(lines[2].contains("External ledger: 1 record(s), 240 tokens"));
+    }
+
+    #[test]
+    fn supports_late_2026_flagship_pricing() {
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        };
+        for (model, expected) in [
+            ("claude-opus-4-7", "$30.0000"),
+            ("claude-opus-5-5", "$24.0000"),
+            ("claude-sonnet-5-5", "$12.0000"),
+            ("claude-haiku-5-5", "$0.6000"),
+            ("gpt-6.3-astra", "$60.0000"),
+            ("gpt-6.1-terra", "$6.0000"),
+            ("gpt-6.2-sol", "$12.0000"),
+            ("gpt-5.4", "$17.5000"),
+            ("deepseek-v4.1-flash", "$0.7500"),
+            ("gemini-4-carbon", "$24.0000"),
+            ("gemini-4-neon", "$18.0000"),
+            ("gemini-4-hydrogen", "$9.0000"),
+            ("gemini-3.8-flash", "$4.5000"),
+            ("gemini-2.5-pro", "$11.2500"),
+        ] {
+            let tier = pricing_for_model(model).expect("known model pricing");
+            let total = usage.estimate_cost_usd_with_pricing(tier).total_cost_usd();
+            assert_eq!(format_usd(total), expected, "model={model}");
+        }
+        assert!(pricing_for_model("totally-unknown-model").is_none());
     }
 }
