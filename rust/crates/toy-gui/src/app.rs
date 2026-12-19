@@ -70,6 +70,7 @@ pub struct ToyApp {
     pub(crate) input: String,
     pub(crate) input_focused: bool,
     pub(crate) input_kind: worker::InputKind,
+    pub(crate) prompt_history: crate::prompt_history::PromptHistory,
     last_receipts: Option<(SessionKey, Vec<InputReceipt>)>,
     /// 当前对话的工具权限模式。默认需要确认，用户可在输入框底部切换为自动批准。
     pub(crate) permission_mode: PermissionMode,
@@ -376,6 +377,7 @@ impl ToyApp {
             input: String::new(),
             input_focused: false,
             input_kind: worker::InputKind::default(),
+            prompt_history: crate::prompt_history::PromptHistory::default(),
             last_receipts: None,
             permission_mode,
             auto_scroll: true,
@@ -945,6 +947,7 @@ impl ToyApp {
         };
         self.auto_scroll = true;
         self.jump_to_latest = true;
+        self.prompt_history.push(&text);
         self.input.clear();
         self.spawn_turn_for(root, session_id, tree, text, "生成中…".to_string());
     }

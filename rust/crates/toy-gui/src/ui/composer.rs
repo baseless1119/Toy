@@ -432,15 +432,41 @@ pub fn show(app: &mut ToyApp, ui: &mut egui::Ui) {
             centered(ui, CHAT_MAX_WIDTH, |ui| {
                 if render_inline_completion(app, ui, &t) {
                     submit = false;
-                } else if submit {
-                    ui.input_mut(|input| {
-                        let mods = if send_with_ctrl {
-                            egui::Modifiers::COMMAND
-                        } else {
-                            egui::Modifiers::NONE
-                        };
-                        input.consume_key(mods, egui::Key::Enter);
-                    });
+                } else {
+                    if app.input_focused {
+                        let (up, down) = ui.input(|input| {
+                            (
+                                input.modifiers.is_none() && input.key_pressed(egui::Key::ArrowUp),
+                                input.modifiers.is_none()
+                                    && input.key_pressed(egui::Key::ArrowDown),
+                            )
+                        });
+                        if up && (app.input.is_empty() || app.prompt_history.is_browsing()) {
+                            if let Some(prev) = app.prompt_history.navigate_prev(&app.input) {
+                                ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                                });
+                                app.input = prev;
+                            }
+                        } else if down && app.prompt_history.is_browsing() {
+                            if let Some(next) = app.prompt_history.navigate_next() {
+                                ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                                });
+                                app.input = next;
+                            }
+                        }
+                    }
+                    if submit {
+                        ui.input_mut(|input| {
+                            let mods = if send_with_ctrl {
+                                egui::Modifiers::COMMAND
+                            } else {
+                                egui::Modifiers::NONE
+                            };
+                            input.consume_key(mods, egui::Key::Enter);
+                        });
+                    }
                 }
                 if hovering_files {
                     ui.label(
