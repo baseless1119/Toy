@@ -31,13 +31,13 @@ mod usage;
 pub use bash::{execute_bash, execute_bash_with_context, BashCommandInput, BashCommandOutput};
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
 pub use checkpoint::{
-    list_checkpoints, undo_latest_checkpoint, FileSnapshot, RestoreReport, TurnCheckpoint,
-    TurnCheckpointRecorder,
+    checkpoint_summary, list_checkpoints, undo_checkpoint_by_id, undo_latest_checkpoint,
+    CheckpointSummary, FileSnapshot, RestoreReport, TurnCheckpoint, TurnCheckpointRecorder,
 };
 pub use compact::{
     compact_session, estimate_session_tokens, estimate_text_tokens, format_compact_summary,
-    get_compact_continuation_message, should_compact, CompactionConfig, CompactionRecord,
-    CompactionResult, TokenBudget,
+    get_compact_continuation_message, should_compact, truncate_oversized_tool_results_with_bytes,
+    CompactionConfig, CompactionRecord, CompactionResult, TokenBudget,
 };
 pub use config::{
     home_dir, ConfigEntry, ConfigError, ConfigLoader, ConfigSource, McpClaudeAiProxyServerConfig,
@@ -58,8 +58,9 @@ pub use extension_execution::{
 pub use extensions::{ExtensionRegistry, ExtensionSpec};
 pub use file_ops::{
     edit_file, edit_file_in, glob_search, glob_search_in, grep_search, grep_search_in, read_file,
-    read_file_in, write_file, write_file_in, EditFileOutput, GlobSearchOutput, GrepSearchInput,
-    GrepSearchOutput, ReadFileOutput, StructuredPatchHunk, TextFilePayload, WriteFileOutput,
+    read_file_in, read_file_in_bounded, resolve_within_root, write_file, write_file_in,
+    EditFileOutput, GlobSearchOutput, GrepSearchInput, GrepSearchOutput, ReadFileOutput,
+    StructuredPatchHunk, TextFilePayload, WriteFileOutput,
 };
 pub use hooks::{HookEvent, HookRunResult, HookRunner};
 pub use jsonl::serve_jsonl;
@@ -72,12 +73,13 @@ pub use mcp_client::{
     McpRemoteTransport, McpSdkTransport, McpStdioTransport,
 };
 pub use mcp_stdio::{
-    spawn_mcp_stdio_process, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
-    ManagedMcpTool, McpInitializeClientInfo, McpInitializeParams, McpInitializeResult,
-    McpInitializeServerInfo, McpListResourcesParams, McpListResourcesResult, McpListToolsParams,
-    McpListToolsResult, McpReadResourceParams, McpReadResourceResult, McpResource,
-    McpResourceContents, McpServerManager, McpServerManagerError, McpStdioProcess, McpTool,
-    McpToolCallContent, McpToolCallParams, McpToolCallResult, UnsupportedMcpServer,
+    is_stateless_initialize_rejection, spawn_mcp_stdio_process, JsonRpcError, JsonRpcId,
+    JsonRpcRequest, JsonRpcResponse, ManagedMcpTool, McpInitializeClientInfo, McpInitializeParams,
+    McpInitializeResult, McpInitializeServerInfo, McpListResourcesParams, McpListResourcesResult,
+    McpListToolsParams, McpListToolsResult, McpReadResourceParams, McpReadResourceResult,
+    McpResource, McpResourceContents, McpServerManager, McpServerManagerError, McpServerState,
+    McpStdioProcess, McpTool, McpToolCallContent, McpToolCallParams, McpToolCallResult,
+    UnsupportedMcpServer, MCP_DEFAULT_PROTOCOL_VERSION, MCP_STATELESS_PROTOCOL_VERSION,
 };
 pub use permissions::{
     PermissionMode, PermissionOutcome, PermissionPolicy, PermissionPromptDecision,
@@ -105,20 +107,21 @@ pub use resources::{
 };
 pub use session::{
     ContentBlock, ConversationMessage, MessageRole, Session, SessionError, SessionMeta,
-    CURRENT_SESSION_VERSION,
+    SessionStats, CURRENT_SESSION_VERSION,
 };
 pub use session_store::{
     create_session, delete_session, extract_session_search_snippet, fork_session, list_sessions,
     load_or_migrate_session_tree, load_session, load_session_state, load_session_state_from_path,
     load_session_tree, new_session_id, save_session, save_session_state,
     save_session_state_to_path, save_session_title, save_session_tree, search_session_contents,
-    session_tree_path, session_tree_path_for, sessions_dir, SessionSummary,
+    session_tree_path, session_tree_path_for, sessions_dir, set_session_pinned, SessionSummary,
 };
 pub use session_tree::{
     SessionBranchMetadata, SessionContextMessage, SessionEntry, SessionEntryKind, SessionTree,
 };
 pub use usage::{
-    format_usd, pricing_for_model, ModelPricing, TokenUsage, UsageCostEstimate, UsageTracker,
+    format_usd, pricing_for_model, ExternalUsageRecord, ModelPricing, StreamMetrics,
+    StreamMetricsRecorder, TokenUsage, UsageBreakdown, UsageCostEstimate, UsageTracker,
 };
 
 #[cfg(test)]

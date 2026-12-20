@@ -49,6 +49,8 @@ pub struct SessionMeta {
     pub updated_at: Option<i64>,
     pub parent_id: Option<String>,
     pub fork_index: Option<usize>,
+    pub pinned: bool,
+    pub tags: Vec<String>,
 }
 
 impl SessionMeta {
@@ -76,6 +78,15 @@ impl SessionMeta {
                 JsonValue::Number(i64::try_from(fork_index).unwrap_or(i64::MAX)),
             );
         }
+        if self.pinned {
+            object.insert("pinned".to_string(), JsonValue::Bool(true));
+        }
+        if !self.tags.is_empty() {
+            object.insert(
+                "tags".to_string(),
+                JsonValue::Array(self.tags.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
         JsonValue::Object(object)
     }
 
@@ -83,6 +94,16 @@ impl SessionMeta {
         let object = value
             .as_object()
             .ok_or_else(|| SessionError::Format("meta must be an object".to_string()))?;
+        let tags = object
+            .get("tags")
+            .and_then(JsonValue::as_array)
+            .map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
         Ok(Self {
             title: object
                 .get("title")
@@ -98,7 +119,58 @@ impl SessionMeta {
                 .get("fork_index")
                 .and_then(JsonValue::as_i64)
                 .and_then(|value| usize::try_from(value).ok()),
+            pinned: object
+                .get("pinned")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            tags,
         })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub active_messages: usize,
+    pub archived_messages: usize,
+    pub user_messages: usize,
+    pub assistant_messages: usize,
+    pub tool_calls: usize,
+    pub tool_errors: usize,
+    pub usage: TokenUsage,
+}
+
+impl SessionStats {
+    #[must_use]
+    pub fn format_status_report(&self, model: Option<&str>) -> String {
+        let pricing = model.and_then(crate::usage::pricing_for_model);
+        let cost = pricing.map_or_else(
+            || self.usage.estimate_cost_usd(),
+            |tier| self.usage.estimate_cost_usd_with_pricing(tier),
+        );
+        let pricing_note = if model.is_some() && pricing.is_none() {
+            " (pricing=estimated-default)"
+        } else {
+            ""
+        };
+        format!(
+            "Messages: {} active, {} archived (user={}, assistant={})\n\
+             Tools: {} calls, {} errors\n\
+             Tokens: {} total (input={}, cache_write={}, cache_read={}, output={})\n\
+             Cache hit: {:.1}% | Est. cost: {}{pricing_note}",
+            self.active_messages,
+            self.archived_messages,
+            self.user_messages,
+            self.assistant_messages,
+            self.tool_calls,
+            self.tool_errors,
+            self.usage.total_tokens(),
+            self.usage.input_tokens,
+            self.usage.cache_creation_input_tokens,
+            self.usage.cache_read_input_tokens,
+            self.usage.output_tokens,
+            self.usage.cache_hit_ratio() * 100.0,
+            crate::usage::format_usd(cost.total_cost_usd()),
+        )
     }
 }
 
@@ -192,6 +264,38 @@ impl Session {
             .clone()
             .or_else(|| derive_title(&self.messages))
             .unwrap_or_else(|| "Untitled session".to_string())
+    }
+
+    /// Aggregates message, tool, error, and billed usage statistics across
+    /// both active and archived messages, inspired by Codex CLI `/status`.
+    #[must_use]
+    pub fn stats(&self) -> SessionStats {
+        let mut stats = SessionStats {
+            active_messages: self.messages.len(),
+            archived_messages: self.archived.len(),
+            ..SessionStats::default()
+        };
+        for message in self.archived.iter().chain(&self.messages) {
+            match message.role {
+                MessageRole::User => stats.user_messages += 1,
+                MessageRole::Assistant => stats.assistant_messages += 1,
+                MessageRole::System | MessageRole::Tool => {}
+            }
+            if let Some(usage) = message.usage {
+                stats.usage = stats.usage.saturating_add(usage);
+            }
+            for block in &message.blocks {
+                match block {
+                    ContentBlock::ToolUse { .. } => stats.tool_calls += 1,
+                    ContentBlock::ToolResult { is_error: true, .. } => stats.tool_errors += 1,
+                    ContentBlock::Text { .. }
+                    | ContentBlock::ToolResult {
+                        is_error: false, ..
+                    } => {}
+                }
+            }
+        }
+        stats
     }
 
     /// Largest prefix length `<= up_to` that does not cut a tool exchange in half.
@@ -813,5 +917,65 @@ mod tests {
                 text: "new memory".to_string()
             }
         );
+    }
+
+    #[test]
+    fn pinned_and_tags_omit_defaults_and_round_trip() {
+        let plain = Session::new();
+        let plain_json = plain.to_json().render();
+        assert!(!plain_json.contains("\"pinned\""));
+        assert!(!plain_json.contains("\"tags\""));
+
+        let mut tagged = Session::new();
+        tagged.meta.pinned = true;
+        tagged.meta.tags = vec!["rust".to_string(), "urgent".to_string()];
+        let rendered = tagged.to_json().render();
+        let parsed = crate::json::JsonValue::parse(&rendered).expect("parse");
+        let restored = Session::from_json(&parsed).expect("restore");
+        assert!(restored.meta.pinned);
+        assert_eq!(restored.meta.tags, vec!["rust", "urgent"]);
+    }
+
+    #[test]
+    fn computes_session_stats_and_formats_status_report() {
+        let mut session = Session::new();
+        session
+            .archived
+            .push(ConversationMessage::assistant_with_usage(
+                vec![ContentBlock::Text {
+                    text: "old".to_string(),
+                }],
+                Some(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 300,
+                }),
+            ));
+        session.messages.push(ConversationMessage::user_text("hi"));
+        session.messages.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+                input: "{}".to_string(),
+            },
+        ]));
+        session
+            .messages
+            .push(ConversationMessage::tool_result("t1", "bash", "fail", true));
+
+        let stats = session.stats();
+        assert_eq!(stats.active_messages, 3);
+        assert_eq!(stats.archived_messages, 1);
+        assert_eq!(stats.user_messages, 1);
+        assert_eq!(stats.assistant_messages, 2);
+        assert_eq!(stats.tool_calls, 1);
+        assert_eq!(stats.tool_errors, 1);
+        assert_eq!(stats.usage.total_tokens(), 420);
+
+        let report = stats.format_status_report(Some("claude-haiku-4-5"));
+        assert!(report.contains("Messages: 3 active, 1 archived"));
+        assert!(report.contains("Tools: 1 calls, 1 errors"));
+        assert!(report.contains("Cache hit: 75.0%"));
     }
 }

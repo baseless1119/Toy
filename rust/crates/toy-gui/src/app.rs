@@ -70,6 +70,7 @@ pub struct ToyApp {
     pub(crate) input: String,
     pub(crate) input_focused: bool,
     pub(crate) input_kind: worker::InputKind,
+    pub(crate) prompt_history: crate::prompt_history::PromptHistory,
     last_receipts: Option<(SessionKey, Vec<InputReceipt>)>,
     /// 当前对话的工具权限模式。默认需要确认，用户可在输入框底部切换为自动批准。
     pub(crate) permission_mode: PermissionMode,
@@ -104,6 +105,8 @@ pub struct ToyApp {
     pub(crate) running: bool,
     /// 每个会话最多一个后台生成任务；切换会话不会中断其他任务。
     pub(crate) turns: HashMap<SessionKey, RunningTurn>,
+    pub(crate) unread_sessions: std::collections::HashSet<SessionKey>,
+    pub(crate) failed_sessions: std::collections::HashSet<SessionKey>,
     pub(crate) pending_permission: Option<PendingPermission>,
     permission_queue: VecDeque<PendingPermission>,
     /// 每个会话当前已批准的执行计划。
@@ -376,6 +379,7 @@ impl ToyApp {
             input: String::new(),
             input_focused: false,
             input_kind: worker::InputKind::default(),
+            prompt_history: crate::prompt_history::PromptHistory::default(),
             last_receipts: None,
             permission_mode,
             auto_scroll: true,
@@ -400,6 +404,8 @@ impl ToyApp {
             rename_error: None,
             running: false,
             turns: HashMap::new(),
+            unread_sessions: std::collections::HashSet::new(),
+            failed_sessions: std::collections::HashSet::new(),
             pending_permission: None,
             permission_queue: VecDeque::new(),
             plans: HashMap::new(),
@@ -600,6 +606,8 @@ impl ToyApp {
                 self.save_input_draft();
                 self.current_id = Some(id.to_string());
                 let key = (root.clone(), id.to_string());
+                self.unread_sessions.remove(&key);
+                self.failed_sessions.remove(&key);
                 if let Some(plan) = load_plan(&root, id) {
                     self.plans.insert(key, plan);
                 } else {
@@ -945,6 +953,7 @@ impl ToyApp {
         };
         self.auto_scroll = true;
         self.jump_to_latest = true;
+        self.prompt_history.push(&text);
         self.input.clear();
         self.spawn_turn_for(root, session_id, tree, text, "生成中…".to_string());
     }
@@ -1545,6 +1554,19 @@ impl ToyApp {
         }
     }
 
+    fn record_turn_badge(&mut self, key: &SessionKey, viewing: bool, succeeded: bool) {
+        if viewing {
+            self.unread_sessions.remove(key);
+            self.failed_sessions.remove(key);
+        } else if succeeded {
+            self.failed_sessions.remove(key);
+            self.unread_sessions.insert(key.clone());
+        } else {
+            self.unread_sessions.remove(key);
+            self.failed_sessions.insert(key.clone());
+        }
+    }
+
     fn finish_turn(
         &mut self,
         key: &SessionKey,
@@ -1592,6 +1614,7 @@ impl ToyApp {
             self.refresh_workspace(&key.0);
         }
         self.sync_running();
+        self.record_turn_badge(key, viewing, succeeded);
         if viewing {
             if let Some(error) = save_error {
                 self.set_error(format!("保存失败（内存状态已保留）: {error}"));
@@ -1801,6 +1824,35 @@ impl ToyApp {
             output.push_str("\n\n");
         }
         output.trim_end().to_string()
+    }
+
+    /// Formats a copyable session status report inspired by Codex CLI `/status`.
+    pub(crate) fn session_status_report(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(root) = &self.project_root {
+            lines.push(format!("Project: {}", crate::projects::display_path(root)));
+        }
+        if let Some(id) = &self.current_id {
+            lines.push(format!("Session ID: {id}"));
+        }
+        let model = self.selected_settings().model;
+        if !model.trim().is_empty() {
+            lines.push(format!("Model: {model}"));
+        }
+        lines.push(format!("Permission mode: {:?}", self.permission_mode));
+        lines.push(format!("Checkpoints: {}", self.checkpoint_count));
+        if let Some(session) = &self.session {
+            lines.push(format!("Title: {}", session.title()));
+            lines.push(format!("Pinned: {}", session.meta.pinned));
+            lines.push(
+                session
+                    .stats()
+                    .format_status_report((!model.trim().is_empty()).then_some(model.as_str())),
+            );
+        } else {
+            lines.push("Session: (none loaded)".to_string());
+        }
+        lines.join("\n")
     }
 
     pub(crate) fn delete_message(&mut self, source_index: usize) {
@@ -2078,6 +2130,27 @@ impl ToyApp {
         self.rename_buffer = title;
         self.rename_error = None;
         self.pending_rename_session = Some(id.to_string());
+    }
+
+    pub(crate) fn toggle_pin_session(&mut self, root: &std::path::Path, id: &str, pinned: bool) {
+        if let Err(error) = runtime::set_session_pinned(root, id, pinned) {
+            self.set_error(format!("更新置顶状态失败: {error}"));
+            return;
+        }
+        if self.project_root.as_deref() == Some(root) && self.current_id.as_deref() == Some(id) {
+            if let Some(session) = &mut self.session {
+                session.meta.pinned = pinned;
+            }
+        }
+        self.refresh_workspace(root);
+        if self.project_root.as_deref() == Some(root) {
+            self.reload_sessions();
+        }
+        self.status = if pinned {
+            "已置顶会话".to_string()
+        } else {
+            "已取消置顶".to_string()
+        };
     }
 
     pub(crate) fn save_rename_session(&mut self) {

@@ -7,6 +7,7 @@ mod fonts;
 mod icon;
 mod markdown;
 mod projects;
+mod prompt_history;
 mod session_state;
 mod settings;
 #[cfg(test)]

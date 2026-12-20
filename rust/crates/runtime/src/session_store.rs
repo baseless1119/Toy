@@ -81,6 +81,8 @@ fn summary_from_session(id: String, session: &Session) -> SessionSummary {
         updated_at,
         parent_id: session.meta.parent_id.clone(),
         fork_index: session.meta.fork_index,
+        pinned: session.meta.pinned,
+        tags: session.meta.tags.clone(),
     }
 }
 
@@ -124,6 +126,8 @@ pub struct SessionSummary {
     pub updated_at: i64,
     pub parent_id: Option<String>,
     pub fork_index: Option<usize>,
+    pub pinned: bool,
+    pub tags: Vec<String>,
 }
 
 fn collect_session_ids(dir: &Path) -> Result<BTreeSet<String>, SessionError> {
@@ -280,8 +284,26 @@ pub fn list_sessions(project_root: &Path) -> Result<Vec<SessionSummary>, Session
         cache_session_summary(linear_path, stamps, summary.clone());
         summaries.push(summary);
     }
-    summaries.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
+    summaries.sort_by(|a, b| {
+        (!a.pinned, std::cmp::Reverse(a.updated_at), &a.id).cmp(&(
+            !b.pinned,
+            std::cmp::Reverse(b.updated_at),
+            &b.id,
+        ))
+    });
     Ok(summaries)
+}
+
+/// Pins or unpins a persisted session without modifying its conversation history.
+pub fn set_session_pinned(project_root: &Path, id: &str, pinned: bool) -> Result<(), SessionError> {
+    let (mut session, mut tree) = load_session_state(project_root, id)?;
+    if session.meta.pinned == pinned {
+        return Ok(());
+    }
+    session.meta.pinned = pinned;
+    tree.update_metadata(session.meta)?;
+    save_session_state(project_root, id, &mut tree)?;
+    Ok(())
 }
 
 pub fn load_session(project_root: &Path, id: &str) -> Result<Session, SessionError> {
@@ -1056,6 +1078,39 @@ mod tests {
         assert!(super::search_session_contents(&root, "brandnewphrase")
             .expect("after delete")
             .is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_sessions_sort_first_and_persist_across_reloads() {
+        let root = temp_root();
+        let (old_id, mut old_session) = create_session(&root, None).expect("old session");
+        old_session.meta.updated_at = Some(100);
+        let mut old_tree = crate::SessionTree::from_linear_session(&old_session);
+        super::save_session_state(&root, &old_id, &mut old_tree).expect("save old");
+
+        let (new_id, mut new_session) = create_session(&root, None).expect("new session");
+        new_session.meta.updated_at = Some(200);
+        let mut new_tree = crate::SessionTree::from_linear_session(&new_session);
+        super::save_session_state(&root, &new_id, &mut new_tree).expect("save new");
+
+        let before = list_sessions(&root).expect("before");
+        assert_eq!(before.len(), 2);
+        let first_id = before[0].id.clone();
+        let second_id = before[1].id.clone();
+
+        super::set_session_pinned(&root, &second_id, true).expect("pin second");
+        let after_pin = list_sessions(&root).expect("after pin");
+        assert_eq!(after_pin[0].id, second_id);
+        assert!(after_pin[0].pinned);
+        assert_eq!(after_pin[1].id, first_id);
+        assert!(!after_pin[1].pinned);
+
+        super::set_session_pinned(&root, &second_id, false).expect("unpin second");
+        let after_unpin = list_sessions(&root).expect("after unpin");
+        assert_eq!(after_unpin[0].id, first_id);
+        assert_eq!(after_unpin[1].id, second_id);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -827,8 +827,10 @@ where
         let mut verification_attempts = 0;
         let mut in_loop_removed = 0usize;
         let mut overflow_recovery_attempts = 0usize;
+        let failure_breaker_threshold: usize = 3;
         let mut recent_tool_calls: std::collections::VecDeque<u64> =
             std::collections::VecDeque::with_capacity(16);
+        let mut consecutive_failures: Option<(u64, usize)> = None;
 
         loop {
             if context.is_cancelled() {
@@ -1127,7 +1129,26 @@ where
                 }
                 recent_tool_calls.push_back(call_fingerprint);
 
-                let (result_message, diagnostics) = if prior_repeats >= 4 {
+                let failure_breaker_count = consecutive_failures
+                    .filter(|(fp, count)| {
+                        *fp == call_fingerprint && *count >= failure_breaker_threshold
+                    })
+                    .map(|(_, count)| count);
+
+                let (result_message, diagnostics) = if let Some(fail_count) = failure_breaker_count
+                {
+                    (
+                        ConversationMessage::tool_result(
+                            tool_use_id.clone(),
+                            tool_name,
+                            format!(
+                                "[Failure Circuit Breaker] Blocked repeated identical failing tool call ({fail_count} consecutive failures). Fix the root cause or switch strategy before retrying."
+                            ),
+                            true,
+                        ),
+                        ToolDiagnostics::default(),
+                    )
+                } else if prior_repeats >= 4 {
                     (
                         ConversationMessage::tool_result(
                             tool_use_id.clone(),
@@ -1279,8 +1300,17 @@ where
                 );
                 if result_is_error {
                     errored_this_iteration = true;
-                } else if tool_is_mutating {
-                    mutated_this_iteration = true;
+                    consecutive_failures = match consecutive_failures {
+                        Some((fp, count)) if fp == call_fingerprint => {
+                            Some((fp, count.saturating_add(1)))
+                        }
+                        _ => Some((call_fingerprint, 1)),
+                    };
+                } else {
+                    consecutive_failures = None;
+                    if tool_is_mutating {
+                        mutated_this_iteration = true;
+                    }
                 }
                 self.append_message(result_message.clone());
                 tool_results.push(result_message);
@@ -2899,6 +2929,63 @@ mod tests {
         };
         assert!(fifth_output.0.contains("[Doom-Loop Guard]"));
         assert!(fifth_output.1);
+    }
+
+    #[test]
+    fn failure_circuit_breaker_blocks_fourth_consecutive_identical_failure() {
+        use crate::ToolError;
+        use std::sync::{Arc, Mutex};
+        struct FailingLoopApi {
+            step: usize,
+        }
+        impl ApiClient for FailingLoopApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.step += 1;
+                if self.step <= 4 {
+                    Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: format!("fail_{}", self.step),
+                            name: "broken".to_string(),
+                            input: "{\"cmd\":\"nope\"}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ])
+                } else {
+                    Ok(vec![
+                        AssistantEvent::TextDelta("stopped retrying".to_string()),
+                        AssistantEvent::MessageStop,
+                    ])
+                }
+            }
+        }
+        let exec_count = Arc::new(Mutex::new(0usize));
+        let exec_clone = Arc::clone(&exec_count);
+        let executor = StaticToolExecutor::new().register("broken", move |_| {
+            *exec_clone.lock().expect("lock") += 1;
+            Err(ToolError::new("boom"))
+        });
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            FailingLoopApi { step: 0 },
+            executor,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        let summary = runtime
+            .run_turn("try failing tool", None)
+            .expect("turn should complete after circuit breaker");
+        assert_eq!(*exec_count.lock().expect("lock"), 3);
+        let fourth = match &summary.tool_results[3].blocks[0] {
+            ContentBlock::ToolResult {
+                output, is_error, ..
+            } => (output.as_str(), *is_error),
+            other => panic!("unexpected block: {other:?}"),
+        };
+        assert!(fourth.0.contains("[Failure Circuit Breaker]"));
+        assert!(fourth.1);
     }
 
     #[test]

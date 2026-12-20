@@ -20,6 +20,8 @@ pub struct TextFilePayload {
     pub start_line: usize,
     #[serde(rename = "totalLines")]
     pub total_lines: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,6 +134,8 @@ pub struct GrepSearchOutput {
 const IGNORED_SEARCH_DIRS: &[&str] = &[".git", "target", "node_modules", ".toy"];
 const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8192;
+const DEFAULT_MAX_READ_OUTPUT_BYTES: usize = 512 * 1024;
+const DEFAULT_MAX_READ_LINE_BYTES: usize = 16 * 1024;
 
 pub fn read_file(
     path: &str,
@@ -148,6 +152,27 @@ pub fn read_file_in(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> io::Result<ReadFileOutput> {
+    read_file_in_bounded(
+        cwd,
+        path,
+        offset,
+        limit,
+        DEFAULT_MAX_READ_OUTPUT_BYTES,
+        DEFAULT_MAX_READ_LINE_BYTES,
+    )
+}
+
+/// Reads a slice of a UTF-8 file while capping both total returned bytes and
+/// single-line byte length (protecting context windows from minified files).
+/// Remaining lines are still scanned for exact `total_lines` and UTF-8 validity.
+pub fn read_file_in_bounded(
+    cwd: &Path,
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    max_output_bytes: usize,
+    max_line_bytes: usize,
+) -> io::Result<ReadFileOutput> {
     let absolute_path = normalize_path_in(cwd, path)?;
     let mut reader = BufReader::new(fs::File::open(&absolute_path)?);
     let start = offset.unwrap_or(0);
@@ -156,21 +181,45 @@ pub fn read_file_in(
     let mut line = String::new();
     let mut total_lines = 0;
     let mut num_lines = 0;
+    let mut truncated = false;
+    let mut output_capped = false;
     // Keep only the requested slice and one reusable line buffer. Scan the
     // remaining lines for totalLines and UTF-8 validation, as before.
     while reader.read_line(&mut line)? != 0 {
-        if total_lines >= start && num_lines < limit {
+        if !output_capped && total_lines >= start && num_lines < limit {
             if line.ends_with('\n') {
                 line.pop();
                 if line.ends_with('\r') {
                     line.pop();
                 }
             }
-            if num_lines > 0 {
-                selected.push('\n');
+            let rendered_line = if line.len() > max_line_bytes {
+                truncated = true;
+                truncate_line_utf8(&line, max_line_bytes)
+            } else {
+                line.clone()
+            };
+            let separator = usize::from(num_lines > 0);
+            if num_lines > 0
+                && selected
+                    .len()
+                    .saturating_add(separator + rendered_line.len())
+                    > max_output_bytes
+            {
+                truncated = true;
+                output_capped = true;
+            } else if num_lines == 0 && rendered_line.len() > max_output_bytes {
+                truncated = true;
+                output_capped = true;
+                selected.push_str(&truncate_line_utf8(&rendered_line, max_output_bytes));
+                num_lines += 1;
+            } else {
+                if num_lines > 0 {
+                    selected.push('\n');
+                }
+                selected.push_str(&rendered_line);
+                num_lines += 1;
             }
-            selected.push_str(&line);
-            num_lines += 1;
         }
         total_lines += 1;
         line.clear();
@@ -185,8 +234,20 @@ pub fn read_file_in(
             num_lines,
             start_line: start_index.saturating_add(1),
             total_lines,
+            truncated,
         },
     })
+}
+
+fn truncate_line_utf8(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [line truncated; {} bytes]", &line[..end], line.len())
 }
 
 pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
@@ -748,6 +809,102 @@ fn normalize_path_allow_missing_in(cwd: &Path, path: &str) -> PathBuf {
     candidate
 }
 
+/// Resolves `raw_path` relative to `root` and rejects path traversal (`..`),
+/// external absolute paths, and symlinks pointing outside `root`.
+/// For files that do not exist yet, the deepest existing ancestor is
+/// canonicalized so a symlinked parent cannot bypass the boundary check.
+pub fn resolve_within_root(root: &Path, raw_path: &str) -> io::Result<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must not be empty",
+        ));
+    }
+    let canonical_root = root.canonicalize()?;
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        canonical_root.join(trimmed)
+    };
+    let lexical = normalize_lexical_components(&candidate);
+    if !path_within_root(&lexical, &canonical_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path escapes project root: {trimmed}"),
+        ));
+    }
+
+    if let Ok(canonical_target) = candidate.canonicalize() {
+        if !path_within_root(&canonical_target, &canonical_root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path symlink escapes project root: {trimmed}"),
+            ));
+        }
+        return Ok(canonical_target);
+    }
+
+    // Target does not exist yet: canonicalize the deepest existing ancestor
+    // and re-append the remaining non-existent tail components.
+    let mut existing = lexical.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !path_within_root(&resolved, &canonical_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path ancestor symlink escapes project root: {trimmed}"),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn normalize_lexical_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_within_root(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let cand_s = candidate.to_string_lossy().to_ascii_lowercase();
+        let root_s = root.to_string_lossy().to_ascii_lowercase();
+        cand_s == root_s
+            || cand_s
+                .strip_prefix(&root_s)
+                .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -960,5 +1117,87 @@ mod tests {
         assert!(hunks[0].lines.iter().any(|l| l == "+row-25-edited"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_file_in_bounded_caps_output_and_long_utf8_lines() {
+        let dir = temp_path("bounded-read");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("minified.txt");
+        let content = format!("{}\nsecond-line\nthird-line\n", "汉".repeat(30));
+        fs::write(&file, &content).unwrap();
+
+        let output = super::read_file_in_bounded(&dir, "minified.txt", None, None, 55, 20).unwrap();
+        assert!(output.file.truncated);
+        assert_eq!(output.file.total_lines, 3);
+        assert!(output.file.content.contains("[line truncated; 90 bytes]"));
+        assert!(output.file.num_lines >= 1 && output.file.num_lines < 3);
+
+        let full =
+            super::read_file_in_bounded(&dir, "minified.txt", Some(1), Some(2), 100, 100).unwrap();
+        assert!(!full.file.truncated);
+        assert_eq!(full.file.content, "second-line\nthird-line");
+        assert_eq!(full.file.total_lines, 3);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_within_root_blocks_traversal_and_symlink_escapes() {
+        let base = temp_path("root-guard");
+        let root = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_file = root.join("src").join("lib.rs");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&inside_file, "ok").unwrap();
+        fs::write(&outside_file, "secret").unwrap();
+
+        let canonical_root = root.canonicalize().unwrap();
+        assert_eq!(
+            super::resolve_within_root(&root, "src/lib.rs").unwrap(),
+            canonical_root.join("src").join("lib.rs")
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, "src/new/nested.rs").unwrap(),
+            canonical_root.join("src").join("new").join("nested.rs")
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, "../outside/secret.txt")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, outside_file.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::resolve_within_root(&root, "   ").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        {
+            let link = root.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(
+                super::resolve_within_root(&root, "escape_link/secret.txt")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                super::resolve_within_root(&root, "escape_link/future.txt")
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+
+        let _ = fs::remove_dir_all(base);
     }
 }

@@ -55,6 +55,10 @@ pub struct RuntimeFeatureConfig {
 pub struct RuntimeHookConfig {
     pre_tool_use: Vec<String>,
     post_tool_use: Vec<String>,
+    user_prompt_submit: Vec<String>,
+    session_start: Vec<String>,
+    session_fork: Vec<String>,
+    stop: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -348,7 +352,32 @@ impl RuntimeHookConfig {
         Self {
             pre_tool_use,
             post_tool_use,
+            ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_user_prompt_submit(mut self, commands: Vec<String>) -> Self {
+        self.user_prompt_submit = commands;
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_start(mut self, commands: Vec<String>) -> Self {
+        self.session_start = commands;
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_fork(mut self, commands: Vec<String>) -> Self {
+        self.session_fork = commands;
+        self
+    }
+
+    #[must_use]
+    pub fn with_stop(mut self, commands: Vec<String>) -> Self {
+        self.stop = commands;
+        self
     }
 
     #[must_use]
@@ -359,6 +388,26 @@ impl RuntimeHookConfig {
     #[must_use]
     pub fn post_tool_use(&self) -> &[String] {
         &self.post_tool_use
+    }
+
+    #[must_use]
+    pub fn user_prompt_submit(&self) -> &[String] {
+        &self.user_prompt_submit
+    }
+
+    #[must_use]
+    pub fn session_start(&self) -> &[String] {
+        &self.session_start
+    }
+
+    #[must_use]
+    pub fn session_fork(&self) -> &[String] {
+        &self.session_fork
+    }
+
+    #[must_use]
+    pub fn stop(&self) -> &[String] {
+        &self.stop
     }
 }
 
@@ -494,6 +543,17 @@ fn parse_optional_hooks_config(root: &JsonValue) -> Result<RuntimeHookConfig, Co
             .unwrap_or_default(),
         post_tool_use: optional_string_array(hooks, "PostToolUse", "merged settings.hooks")?
             .unwrap_or_default(),
+        user_prompt_submit: optional_string_array(
+            hooks,
+            "UserPromptSubmit",
+            "merged settings.hooks",
+        )?
+        .unwrap_or_default(),
+        session_start: optional_string_array(hooks, "SessionStart", "merged settings.hooks")?
+            .unwrap_or_default(),
+        session_fork: optional_string_array(hooks, "SessionFork", "merged settings.hooks")?
+            .unwrap_or_default(),
+        stop: optional_string_array(hooks, "Stop", "merged settings.hooks")?.unwrap_or_default(),
     })
 }
 
