@@ -819,6 +819,19 @@ where
     ) -> Result<TurnSummary, RuntimeError> {
         sink(AgentEvent::AgentStart);
         sink(AgentEvent::TurnStart);
+        if !context.is_cancelled() {
+            let prompt_hook = self.hook_runner.run_user_prompt_submit(&user_input);
+            if prompt_hook.is_denied() {
+                let reason = if prompt_hook.messages().is_empty() {
+                    "UserPromptSubmit hook denied prompt".to_string()
+                } else {
+                    prompt_hook.messages().join("; ")
+                };
+                let error = RuntimeError::new(reason);
+                sink(AgentEvent::AgentError(error.to_string()));
+                return Err(error);
+            }
+        }
         self.append_message(ConversationMessage::user_text(user_input));
 
         let mut assistant_messages = Vec::new();
@@ -1364,6 +1377,9 @@ where
             sink(AgentEvent::CompactionEnd {
                 removed_message_count: compaction.removed_message_count,
             });
+        }
+        if !context.is_cancelled() {
+            let _ = self.hook_runner.run_stop("end_turn");
         }
         sink(AgentEvent::TurnEnd);
 
@@ -3179,5 +3195,59 @@ mod tests {
             .restore_session()
             .expect("checkpoint tree must be valid and restorable");
         assert_eq!(restored.messages.len(), 3); // user + assistant(tool_use) + tool_result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_prompt_submit_denies_turn_and_stop_hook_runs_on_completion() {
+        struct SimpleHookApi;
+        impl ApiClient for SimpleHookApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+        let marker = std::env::temp_dir().join(format!(
+            "toy-stop-hook-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let denied_cfg = RuntimeFeatureConfig::default().with_hooks(
+            RuntimeHookConfig::default()
+                .with_user_prompt_submit(vec!["printf 'prompt rejected'; exit 2".to_string()]),
+        );
+        let mut denied_runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            SimpleHookApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+            denied_cfg,
+        );
+        let err = denied_runtime.run_turn("blocked", None).unwrap_err();
+        assert!(err.to_string().contains("prompt rejected"));
+        assert_eq!(denied_runtime.session().messages.len(), 0);
+
+        let stop_cfg = RuntimeFeatureConfig::default().with_hooks(
+            RuntimeHookConfig::default().with_stop(vec![format!("touch '{}'", marker.display())]),
+        );
+        let mut ok_runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            SimpleHookApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+            stop_cfg,
+        );
+        ok_runtime.run_turn("hello", None).expect("turn succeeds");
+        assert!(marker.exists());
+        let _ = std::fs::remove_file(&marker);
     }
 }
