@@ -134,4 +134,16 @@ fn cache_is_bounded_and_published_names_are_exact() {
     );
     assert_eq!(published_capacity("gpt-4.1"), Some(1_047_576));
     assert_eq!(published_capacity("glm-5.3-flash"), Some(1_000_000));
+    assert_eq!(
+        published_capacity("anthropic/claude-opus-4-7"),
+        Some(1_000_000)
+    );
+    assert_eq!(published_capacity("claude-opus-5-5"), Some(1_000_000));
+    assert_eq!(published_capacity("openai/gpt-6.3-astra"), Some(1_000_000));
+    assert_eq!(published_capacity("gpt-6.2-sol"), Some(1_000_000));
+    assert_eq!(
+        published_capacity("google/gemini-4-carbon"),
+        Some(1_048_576)
+    );
+    assert_eq!(published_capacity("gemini-3.8-flash"), Some(1_048_576));
 }
