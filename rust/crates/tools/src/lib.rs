@@ -5093,4 +5093,31 @@ printf 'pwsh:%s' "$1"
             "sleep took too long after cancel: {elapsed:?}"
         );
     }
+
+    #[test]
+    fn read_file_marks_truncated_flag_on_minified_long_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "toy-read-truncated-flag-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("bundle.js");
+        fs::write(&file, "x".repeat(20_000)).expect("write");
+
+        let rendered =
+            super::execute_tool_in_cwd(&dir, "read_file", &json!({ "path": "bundle.js" }))
+                .expect("read_file handled")
+                .expect("read_file succeeds");
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        assert_eq!(parsed["file"]["truncated"], json!(true));
+        assert!(parsed["file"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[line truncated; 20000 bytes]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

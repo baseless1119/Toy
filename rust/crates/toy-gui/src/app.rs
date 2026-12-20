@@ -834,7 +834,14 @@ impl ToyApp {
     }
 
     pub(crate) fn set_error(&mut self, message: impl Into<String>) {
-        self.error = Some(message.into());
+        let mut msg = message.into();
+        if !msg.contains("排查建议：") && !msg.contains("已自动压缩") {
+            if let Some(hint) = api::error_remediation_hint(&msg) {
+                msg.push_str("\n排查建议：");
+                msg.push_str(hint);
+            }
+        }
+        self.error = Some(msg);
         self.status.clear();
     }
 

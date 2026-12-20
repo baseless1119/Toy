@@ -303,14 +303,21 @@ pub(crate) fn published_capacity(model: &str) -> Option<u32> {
         | "claude-3-7-sonnet-20250219"
         | "claude-3-5-sonnet-20241022"
         | "claude-3-5-haiku-20241022" => Some(200_000),
-        "glm-5.3-flash" => Some(1_000_000),
+        "claude-opus-4-7" | "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5"
+        | "glm-5.3-flash" | "gpt-6-astra" | "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" => {
+            Some(1_000_000)
+        }
         "gpt-5.1" | "gpt-5.2" => Some(400_000),
-        "gpt-5.4" => Some(1_050_000),
+        "gpt-5.4" | "gpt-5.4-pro" | "gpt-5.5" => Some(1_050_000),
         "gpt-4.1" | "gpt-4.1-2025-04-14" | "gpt-4.1-mini" | "gpt-4.1-nano" => Some(1_047_576),
         "gpt-4o" | "gpt-4o-2024-08-06" | "gpt-4o-mini" | "deepseek-chat" | "deepseek-reasoner"
         | "kimi-k2" | "qwen3-coder-plus" => Some(128_000),
         "gemini-2.5-pro"
         | "gemini-2.5-flash"
+        | "gemini-3.8-flash"
+        | "gemini-4-carbon"
+        | "gemini-4-neon"
+        | "gemini-4-hydrogen"
         | "deepseek-v4-flash"
         | "deepseek-v4-pro"
         | "deepseek-v4-flash-official"
@@ -333,8 +340,11 @@ fn published_output(model: &str) -> Option<u32> {
         "claude-3-5-sonnet-20241022" | "claude-3-5-haiku-20241022" | "deepseek-chat" => Some(8192),
         "gpt-4o" | "gpt-4o-2024-08-06" | "gpt-4o-mini" => Some(16_384),
         "gpt-4.1" | "gpt-4.1-2025-04-14" | "gpt-4.1-mini" | "gpt-4.1-nano" => Some(32_768),
-        "gpt-5.1" | "gpt-5.2" | "gpt-5.4" => Some(128_000),
-        "gemini-2.5-pro" | "gemini-2.5-flash" | "deepseek-reasoner" => Some(65_536),
+        "claude-opus-4-7" | "claude-opus-5-5" | "claude-sonnet-5-5" | "gpt-5.1" | "gpt-5.2"
+        | "gpt-5.4" | "gpt-5.4-pro" | "gpt-5.5" | "gpt-6-astra" | "gpt-6.3-astra"
+        | "gpt-6.2-sol" | "gpt-6.1-terra" => Some(128_000),
+        "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-3.8-flash" | "gemini-4-carbon"
+        | "gemini-4-neon" | "gemini-4-hydrogen" | "deepseek-reasoner" => Some(65_536),
         _ => None,
     }
 }
